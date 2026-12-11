@@ -46,11 +46,19 @@ avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB 
 5. **Async compute experiment**: `LARP_SUBRENDER_WORKERS=5 LARP_CARD_TIMES=1` smoke test; must show `compute queue > 0 ms` and no device lost. A/B it; only make it default if it wins.
 6. **Further A/B candidates**: `RADV_EXPERIMENTAL=transfer_queue` (NOT `RADV_PERFTEST`), `LARP_OPT_FEED_UNLOCKED=1`, `radv_disable_dcc_stores=false`, `VKD3D_CONFIG += no_staggered_submit`.
 7. **Wave 3 (bigger work)**: port VIctory-xmem idle updatable BLAS demote+compact (~1 GiB VRAM, faster traversal; credit `lobomfz/VIctory-xmem`), hand replacements for translated `f8425d3c`, `776d835d` (compute), `1cd9bc63`, `6318f669` (pixel), GI FinalGather `940c2635`/`2dc364df` to <=64 VGPRs, fix the 3 disabled foliage mesh shaders (`shaders/disabled/README.md`).
-8. **PortWatch**: final authenticated `VODKA_LAB_RECORD=1` run; verify the exported bundle has no personal paths; submit via `playability.minixs.dev` and a nomination issue on `4lwayz/portwatch-vi` (its scout auto-filters repos named like tracked ones).
+8. **PortWatch**: final authenticated `VODKA_LAB_RECORD=1` run (including 4K overlay-visible screenshot + >=60s per-frame MangoHud CSV if needed for `#evidence`); verify the exported bundle has no personal paths; ask user before renaming `Andbal23/vodka` -> `Andbal23/RadeonVI` (avoids `portwatch-vi` scout name filter); submit via `playability.minixs.dev` and a nomination issue on `4lwayz/portwatch-vi`.
+9. **Phase 2 — RadeonVI Launcher (after Wave 2 + Wave 3 + PortWatch #1)**:
+   - Upgrade GTK4 + Libadwaita launcher to **Xmemlauncher + MiniXS + PortWatch Labs** level, in its own dedicated public repo **`Andbal23/RadeonVI-Launcher`** (or cleanly packaged via local GitHub Releases, **NO GitHub Actions workflows!**):
+     - Automatic System & Readiness Check (`GAME_DIR`, Proton/Wine, `ntsync`, ReBAR, Mesa RADV, `gamemode` group + `lib32-gamemode`, `vodka.exe`/DXIL freshness) with 1-click fixes.
+     - Shader & Pipeline Cache manager (`1M`/`2M` DXIL, `drawn-pipelines.txt`, Mesa/vkd3d caches, warm & safe prune).
+     - Gamescope wrapper UI + `--play` headless instant-launch flag + hardware-tailored recommendations.
+     - Self-updater (`git ls-remote` / GitHub Releases) + sanitized diagnostic/crash report + Wave 2/3 & post-processing UI controls + full **RadeonVI** branding.
+     - Local packaging without GitHub Actions: portable **`RadeonVI-Launcher-x86_64.AppImage`** built locally via `/usr/bin/appimagetool` (already installed) + optional local Flatpak bundle script, uploaded directly via `gh release create`.
 
 ## Rules
 
 - Push only to the `andbal23` remote (`git@github.com:Andbal23/vodka.git`); `origin` push is disabled on purpose. No upstream PR without asking.
 - Commit author must stay `Andbal23 <91387090+Andbal23@users.noreply.github.com>`; no personal paths, emails, or local folder names in tracked files.
+- **No GitHub Actions**: do not create or trigger `.github/workflows` runs; build & release artifacts locally (`appimagetool`, `gh release`).
 - Never run builds or heavy work during a benchmark; always warn the user before one.
 - Talk to the user in Hungarian.
