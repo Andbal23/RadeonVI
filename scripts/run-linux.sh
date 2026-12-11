@@ -12,12 +12,15 @@ for cfg in "${XDG_CONFIG_HOME:-$HOME/.config}/vodka-linux-amd/linux.env" "$root/
 done
 
 res_mode="4k"
+hdr_flag=""
 log_file="/tmp/vodka_amd_play.log"
 extra_args=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --4k) res_mode="4k"; shift ;;
         --1440p) res_mode="1440p"; shift ;;
+        --hdr) hdr_flag="1"; shift ;;
+        --sdr) hdr_flag="0"; shift ;;
         --log) log_file="${2:?--log requires a path}"; shift 2 ;;
         *) extra_args+=("$1"); shift ;;
     esac
@@ -118,6 +121,42 @@ if [[ -n "${VKD3D_DLL_DIR:-}" && -f "$VKD3D_DLL_DIR/d3d12/d3d12.dll" && -f "$VKD
     dll_overrides="d3d12=n;d3d12core=n;$dll_overrides"
     vkd3d_cfg="$vkd3d_cfg,memory_allocator_skip_image_heap_clear"
 fi
+
+# Native Wayland HDR10 (winewayland.drv + VkLayer_GE_hdr_colorspace)
+wayland_drv="$PROTON_DIR/files/lib/wine/x86_64-windows/winewayland.drv"
+hdr_layer_dir="$PROTON_DIR/files/share/hdr-colorspace/explicit_layer.d"
+if [[ -n "$hdr_flag" ]]; then
+    want_hdr="$hdr_flag"
+elif [[ -n "${LARP_HDR:-}" ]]; then
+    want_hdr="$LARP_HDR"
+elif [[ -n "${WAYLAND_DISPLAY:-}" && -f "$wayland_drv" ]]; then
+    want_hdr="1"
+else
+    want_hdr="0"
+fi
+display_desc="x11 (SDR)"
+if [[ "$want_hdr" == "1" && -n "${WAYLAND_DISPLAY:-}" && -f "$wayland_drv" ]]; then
+    export WINE_GRAPHICS_DRIVER=wayland
+    export WINE_USE_EGL=1
+    export WINE_DISABLE_FULLSCREEN_HACK=1
+    export WINE_MOVE_HACK=1
+    export DXVK_HDR=1
+    export WAYLANDDRV_FORCE_HDR="${WAYLANDDRV_FORCE_HDR:-0}"
+    dll_overrides="$dll_overrides;winewayland.drv=b"
+    if [[ -d "$hdr_layer_dir" ]]; then
+        export VK_ADD_LAYER_PATH="$hdr_layer_dir${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+        if [[ -n "${VK_LAYER_PATH:-}" ]]; then
+            export VK_LAYER_PATH="$hdr_layer_dir:$VK_LAYER_PATH"
+        fi
+        export WINE_HDR_COLORSPACE_LAYER=1
+    fi
+    export LARP_HDR=1
+    export LARP_HDR_PAPER_WHITE="${LARP_HDR_PAPER_WHITE:-200}"
+    display_desc="wayland (HDR10, paper_white=${LARP_HDR_PAPER_WHITE} nits)"
+else
+    export LARP_HDR=0
+fi
+
 export VKD3D_CONFIG="${VKD3D_CONFIG:-$vkd3d_cfg}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-$dll_overrides}"
 
@@ -188,6 +227,7 @@ fi
 echo "==> Launching VODKA Linux+AMD ($LARP_RESOLUTION)"
 echo "    Exe:         $vodka_exe"
 echo "    Wine:        $wine_bin"
+echo "    Display:     $display_desc"
 echo "    Mesa ICD:    ${VK_DRIVER_FILES:-system} (RADV_DEBUG=${RADV_DEBUG:-default})"
 echo "    vkd3d:       ${VKD3D_DLL_DIR:-proton-builtin} ($VKD3D_CONFIG)"
 echo "    Card budget: ${card_budget_mb:-auto} MB | Async compute: $LARP_ASYNC_COMPUTE | Mip bias: $LARP_MIP_BIAS | RT fast trace: $LARP_RT_FAST_TRACE"

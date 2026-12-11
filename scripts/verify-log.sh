@@ -30,6 +30,12 @@ echo "    FSR FG Ctx:  ${fg_ctx:-not found}"
 fg_inputs=$(grep "frame generation: the first frame with inputs" "$log_file" | tail -n1 || true)
 echo "    FG Inputs:   ${fg_inputs:-not yet in-world}"
 
+hdr_dxgi=$(grep "HDR display output queried via DXGI" "$log_file" | tail -n1 || true)
+hdr_mode=$(grep "HDR mode: enabled (HDR10)" "$log_file" | tail -n1 || true)
+hdr_sc=$(grep "swap chain: HDR10" "$log_file" | tail -n1 || true)
+echo "    HDR DXGI:    ${hdr_dxgi:-not queried}"
+echo "    HDR SwapCh:  ${hdr_sc:-${hdr_mode:-SDR}}"
+
 world_fps=$(grep -E "fps,.*draws/frame" "$log_file" | grep -v "1 draws/frame\|4 draws/frame\|9 draws/frame\|11 draws/frame" | tail -n 5 || true)
 if [[ -n "$world_fps" ]]; then
     echo "    Recent In-World FPS:"

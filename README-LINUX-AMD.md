@@ -40,8 +40,10 @@ A Linux + AMD RDNA 2 fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vo
 
 # 2. Configure ~/.config/vodka-linux-amd/linux.env (or ./linux.env)
 #    with GAME_DIR=/path/to/game
-./scripts/run-linux.sh --4k     # 3840x2160 (default)
+./scripts/run-linux.sh --4k     # 3840x2160 (default, Wayland HDR10 if available)
 ./scripts/run-linux.sh --1440p  # 2560x1440
+./scripts/run-linux.sh --hdr    # force native Wayland HDR10 (LARP_HDR_PAPER_WHITE=200)
+./scripts/run-linux.sh --sdr    # force SDR mode
 ```
 
 In-game hotkeys: `F9` performance HUD, `F10` live settings & controls, `Alt+Enter` borderless fullscreen.
