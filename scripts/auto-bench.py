@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import csv
 import fcntl
+import io
 import json
 import math
 import os
@@ -24,7 +25,6 @@ import platform
 import re
 import shutil
 import signal
-import socket
 import statistics
 import struct
 import subprocess
@@ -34,7 +34,7 @@ import time
 import uuid
 from pathlib import Path
 
-FORK_REPO_URL = "https://github.com/Andbal23/vodka"
+FORK_REPO_URL = "https://github.com/Andbal23/RadeonVI"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 EV_SYN = 0x00
@@ -500,29 +500,34 @@ def update_status_fps(overall: dict, path_label: str) -> None:
         print(f"warning: could not update status file {path}: {e}", file=sys.stderr)
 
 
-def mango_start(control: str) -> None:
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
-        conn.settimeout(2)
-        conn.connect("\0" + control)
-        conn.recv(4096)
-        conn.sendall(b":logging=1;")
-
-
-def mango_frames(path: Path) -> dict:
-    with path.open(encoding="utf-8", errors="replace", newline="") as fh:
-        rows = csv.reader(fh)
-        header = next((row for row in rows if {"frametime", "elapsed"} <= set(row)), None)
-        if header is None:
+def mango_frames(path: Path, world_offset: int = 0, dest: Path | None = None) -> dict:
+    header_bytes = bytearray()
+    with path.open("rb") as fh:
+        for line in iter(fh.readline, b""):
+            header_bytes.extend(line)
+            header = next(csv.reader([line.decode("utf-8", errors="replace")]))
+            if {"frametime", "elapsed"} <= set(header):
+                break
+        else:
             return {}
-        frametime, elapsed = header.index("frametime"), header.index("elapsed")
-        samples = []
-        for row in rows:
-            try:
-                ms, ns = float(row[frametime]), int(row[elapsed])
-            except (ValueError, IndexError):
-                continue
-            if ms > 0 and math.isfinite(ms) and ns >= 0:
-                samples.append((ns, ms))
+        if world_offset > fh.tell():
+            fh.seek(world_offset - 1)
+            if fh.read(1) != b"\n":
+                fh.readline()
+        payload = fh.read()
+    # MangoHud flushes completed rows as it writes them. Omit a trailing
+    # partial row if the game exited while it was writing.
+    payload = payload[:payload.rfind(b"\n") + 1]
+    rows = csv.reader(io.StringIO(payload.decode("utf-8", errors="replace")))
+    frametime, elapsed = header.index("frametime"), header.index("elapsed")
+    samples = []
+    for row in rows:
+        try:
+            ms, ns = float(row[frametime]), int(row[elapsed])
+        except (ValueError, IndexError):
+            continue
+        if ms > 0 and math.isfinite(ms) and ns >= 0:
+            samples.append((ns, ms))
     if not samples:
         return {}
     duration = (samples[-1][0] - samples[0][0]) / 1e9
@@ -530,6 +535,9 @@ def mango_frames(path: Path) -> dict:
         return {}
     slowest = sorted((ms for _, ms in samples), reverse=True)
     avg_ms = statistics.fmean(slowest)
+    if dest is not None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(header_bytes + payload)
     return {
         "duration_secs": round(duration, 3),
         "frames": len(samples),
@@ -582,15 +590,14 @@ def main() -> int:
         cmd.append("--card-times")
 
     mango_tmp = None
-    mango_control = ""
+    mango_world_offsets = {}
     if args.portwatch_evidence:
         mango_tmp = tempfile.TemporaryDirectory(prefix="vodka_mango_")
         mango_dir = Path(mango_tmp.name)
-        mango_control = "vodka-portwatch-" + uuid.uuid4().hex
         config = mango_dir / "MangoHud.conf"
         config.write_text(
             (root / "config" / "mangohud.conf").read_text(encoding="utf-8")
-            + f"\ncontrol={mango_control}\noutput_folder={mango_dir}\nlog_interval=0\nlog_duration=65\n",
+            + f"\noutput_folder={mango_dir}\nautostart_log=1\nlog_interval=0\n",
             encoding="utf-8",
         )
         env.pop("MANGOHUD_CONFIG", None)
@@ -645,11 +652,8 @@ def main() -> int:
                 if m := FPS_RE.search(line):
                     draws = int(m.group("draws"))
                     if draws >= 1000 and not in_world:
-                        if mango_control:
-                            try:
-                                mango_start(mango_control)
-                            except OSError as e:
-                                print(f"warning: could not start in-world MangoHud recording: {e}", file=sys.stderr)
+                        if mango_tmp:
+                            mango_world_offsets = {p: p.stat().st_size for p in mango_dir.glob("*.csv")}
                         in_world = True
                         phase = "static"
                         phase_start = now
@@ -731,10 +735,8 @@ def main() -> int:
     mango = {}
     if mango_tmp:
         for csv_path in sorted(mango_dir.glob("*.csv")):
-            if mango := mango_frames(csv_path):
-                shot_dir.mkdir(parents=True, exist_ok=True)
-                dest = shot_dir / "mangohud-frames.csv"
-                shutil.copy2(csv_path, dest)
+            dest = shot_dir / "mangohud-frames.csv"
+            if mango := mango_frames(csv_path, mango_world_offsets.get(csv_path, 0), dest):
                 mango["path"] = str(dest)
                 break
         mango_tmp.cleanup()
