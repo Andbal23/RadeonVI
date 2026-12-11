@@ -35,22 +35,19 @@ avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB 
 | HDR: auto `WAYLANDDRV_PRIMARY_MONITOR`, `WAYLANDDRV_FORCE_HDR=1`; `ionice` before `gamemoderun`; `VKD3D_CONFIG += no_default_heap_robustness` | `run-linux.sh` | `LARP_VKD3D_HEAP_ROBUSTNESS=1` |
 | Lab bundle scrubbing, ANSI-safe log parsing, driver/kernel/repo metadata, credits | `launcher/vodka_launcher.py`, `scripts/auto-bench.py`, `README-LINUX-AMD.md` | n/a |
 
-## Next steps, in order
+## Validation and remaining work
 
 1. **Unit tests — DONE (32/32 PASS under Proton Wine)** *(requires `LD_LIBRARY_PATH` + `WINEPATH` pointing at GE-Proton's `lib/vkd3d/x86_64-windows`, `lib/wine/vkd3d-proton/x86_64-windows`, `lib/wine/dxvk/x86_64-windows` + `WINEDEBUG=-all`)*:
    - `larp-shader` (`fast_f16`, `half_sum`): **PASS (2/2)**.
    - `larp-gpu` (`barriers::copy_source_layout_tests`, `capture::tests`, `cardmem::tests`, `heapfeed::tests`, `rt::build_batch_tests`, `rt::compaction_tests`): **PASS (27/27, 1 ignored manual bench)**.
    - `vodka` (`apps/larp` `intro::tests`): **PASS (3/3)**.
-2. **Smoke test in game** (run **1x `portwatch-rt` headless capture or `auto-bench.py --runs 1 --profile`** OR `./scripts/run-linux.sh`, warn user BEFORE touching screen!). Check the log with `scripts/verify-log.sh`: no `0x887A0005`, no device lost, `HDR10` swap chain active (`hdr_active=true`), `gamemode` clean, `heapfeed` reports direct ReBAR flushes, `LARP_MIP_BIAS` active, `0` untranslated shaders, drawn pipelines saved (`drawn-pipelines.txt`).
-   If it crashes or renders wrong, bisect with the toggles in the table (fastest first: `LARP_FED_REBAR=0`, `LARP_INLINE_COPIES=0`, `LARP_SHADER_OPT=15615`, then revert the RayQuery shader commit hunk).
-3. **4K screenshot parity** vs baseline captures (RT shadows/GI, water foam, DoF, foliage, character faces).
-4. **A/B**: tell the user first not to touch mouse/keyboard, then
-   `VODKA_LAB_RECORD=0 python3 scripts/ab-bench.py run --label wave2 --runs 3 --preset portwatch-rt` and `compare base-pw wave2`.
-5. **Async compute experiment**: `LARP_SUBRENDER_WORKERS=5 LARP_CARD_TIMES=1` smoke test; must show `compute queue > 0 ms` and no device lost. A/B it; only make it default if it wins.
-6. **Further A/B candidates**: `RADV_EXPERIMENTAL=transfer_queue` (NOT `RADV_PERFTEST`), `LARP_OPT_FEED_UNLOCKED=1`, `radv_disable_dcc_stores=false`, `VKD3D_CONFIG += no_staggered_submit`.
-7. **Wave 3 (bigger work)**: port VIctory-xmem idle updatable BLAS demote+compact (~1 GiB VRAM, faster traversal; credit `lobomfz/VIctory-xmem`), hand replacements for translated `f8425d3c`, `776d835d` (compute), `1cd9bc63`, `6318f669` (pixel), GI FinalGather `940c2635`/`2dc364df` to <=64 VGPRs, fix the 3 disabled foliage mesh shaders (`shaders/disabled/README.md`).
-8. **PortWatch**: final authenticated `VODKA_LAB_RECORD=1` run (including 4K overlay-visible screenshot + >=60s per-frame MangoHud CSV if needed for `#evidence`); verify the exported bundle has no personal paths; use the `Andbal23/RadeonVI` URL in the `4lwayz/portwatch-vi` nomination. The MiniXS Playability site accepts official MiniXS releases.
-9. **Phase 2 — RadeonVI Launcher (after Wave 2 + Wave 3 + PortWatch #1)**:
+2. **Wave 2 smoke and A/B — done.** The 4K HDR10 smoke and all three `wave2` A/B runs passed. The separate 30 FPS FSR Balanced smoke with 2× frame generation also reached the world. The intro default fix applies to normal game launches.
+3. **4K visual checks.** The opening outdoor scene covers character faces, palms and shadows. Matching water, depth-of-field and ground-cover scenes remain to be checked.
+4. **Alternate settings — measured.** The five-worker configuration used the compute queue and completed three runs. Its 1% low proxy regressed. Transfer queue, unlocked feed, DCC stores and non-staggered submits completed one screening run each. [Results and defaults](../README-LINUX-AMD.md#wave-2-ab-benchmark)
+5. **Wave 3 shader work.** The three foliage source files now use the shared heap layout and compile on both heap sizes. An isolated run applied all three replacements, measured draws for `adc5c689` and `89a62261`, and showed no geometry break-up in the opening scene. Keep the production translations active while checking the ground-cover and gas-station cases.
+6. **Wave 3 performance work.** The local shader store supplied references for all nine requested hashes. Offline RADV trials with postponed loads, lane-private LDS and a serial bent-normal filter still used more than 64 VGPRs for `940c2635` and `2dc364df`. The four hand-written replacements and the idle BLAS demote/compaction port remain open. VIctory-xmem (`lobomfz/VIctory-xmem`, GPLv3) retains immutable build inputs and replaces its ledger entries at a GPU card point. RadeonVI's title-sized sparse ranges and in-place update path require equivalent input and lifetime handling before demotion.
+7. **PortWatch.** The Wave 2 reference bundle is ready for comparison. After Wave 3 passes, repeat `VODKA_LAB_RECORD=1 python3 scripts/auto-bench.py --preset portwatch-rt --portwatch-evidence` and verify the exported ZIP before using the `Andbal23/RadeonVI` URL in the `4lwayz/portwatch-vi` nomination. The MiniXS Playability site accepts official MiniXS releases.
+8. **Phase 2 — RadeonVI Launcher (after Wave 2 + Wave 3 + PortWatch #1)**:
    - Upgrade GTK4 + Libadwaita launcher to **Xmemlauncher + MiniXS + PortWatch Labs** level, in its own dedicated public repo **`Andbal23/RadeonVI-Launcher`** (or cleanly packaged via local GitHub Releases, **NO GitHub Actions workflows!**):
      - Automatic System & Readiness Check (`GAME_DIR`, Proton/Wine, `ntsync`, ReBAR, Mesa RADV, `gamemode` group + `lib32-gamemode`, `vodka.exe`/DXIL freshness) with 1-click fixes.
      - Shader & Pipeline Cache manager (`1M`/`2M` DXIL, `drawn-pipelines.txt`, Mesa/vkd3d caches, warm & safe prune).
