@@ -49,8 +49,11 @@ RX 6800 XT 16 GiB, `portwatch-rt` at 3840×2160 HDR10, FSR 3.1.6 Quality, hardwa
 | :--- | ---: | ---: | ---: | ---: |
 | `base-pw` | 36.02 ± 1.08 | 4.42 ± 5.24 | 1.34 ± 0.04 | 0 |
 | Wave 2 (`100cfb4`) | 38.29 ± 0.77 | 18.33 ± 2.58 | 5.72 ± 1.73 | 0 |
+| Wave 2 with `LARP_SUBRENDER_WORKERS=5` | 38.94 ± 1.07 | 11.52 ± 2.75 | 6.51 ± 1.22 | 0 |
 
 The legacy harness estimates the lows from the slowest reported p99 and the maximum present interval across five-second windows. Per-frame MangoHud telemetry provides the frame distribution for evidence runs.
+
+The five-worker profile recorded up to 2.88 ms of compute queue work per frame. The average FPS difference was within run-to-run variance and the 1% low proxy fell, so normal launches retain the default worker count.
 
 ---
 
@@ -128,6 +131,9 @@ The launcher provides 4 tabs:
 
 # Automated hands-free 360° spin benchmark (with live FPS/1%/0.1% overlay)
 python3 scripts/auto-bench.py --preset portwatch-rt --hdr
+
+# In-world per-frame MangoHud log and 4K screenshots for the Labs ZIP exporter
+VODKA_LAB_RECORD=1 python3 scripts/auto-bench.py --preset portwatch-rt --portwatch-evidence
 
 # Multi-run A/B benchmark harness (mean ± sd + noise test, opt-out of lab_runs.json)
 python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt

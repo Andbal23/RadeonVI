@@ -40,7 +40,11 @@ PORTWATCH_VI_URL = "https://github.com/4lwayz/portwatch-vi"
 FORK_REPO_URL = "https://github.com/Andbal23/vodka"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-_HOME_UNIX_RE = re.compile(r"/home/[A-Za-z0-9._-]+")
+_QUOTED_PRIVATE_PATH_RE = re.compile(
+    r'''(["'])(?:/(?:home|run/media|media|mnt)/|[A-Za-z]:[\\/])[^\r\n]*?\1''',
+    re.IGNORECASE,
+)
+_HOME_UNIX_RE = re.compile(r"/home/[^\s\"'<>|;,\]]+")
 _HOME_WIN_RE = re.compile(
     r"(?:[A-Za-z]:\\{1,2}home\\{1,2}[A-Za-z0-9._-]+|C:\\{1,2}users\\{1,2}[A-Za-z0-9._-]+)",
     re.IGNORECASE,
@@ -50,7 +54,7 @@ _MOUNT_WIN_RE = re.compile(
     r"[A-Za-z]:\\{1,2}(?:run\\{1,2}media|media|mnt)\\{1,2}[^\s\"'<>|;,\]]+",
     re.IGNORECASE,
 )
-_WINE_DRIVE_RE = re.compile(r"(?<![A-Za-z0-9_])[D-Yd-y]:\\{1,2}[^\s\"'<>|;,\]]+")
+_WINE_DRIVE_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\{1,2}[^\s\"'<>|;,\]]+")
 _TMP_SESSION_RE = re.compile(r"/tmp/claude-[^\s\"'<>|;,\]]+")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 # Match valid IPv4 addresses (first octet >= 10, each octet 0-255) so 4-part
@@ -86,7 +90,8 @@ def _runtime_identity_patterns() -> tuple[re.Pattern[str] | None, re.Pattern[str
 def scrub_log_text(text: str, strip_ansi: bool = True) -> str:
     if strip_ansi:
         text = _ANSI_RE.sub("", text)
-    text = _HOME_UNIX_RE.sub("/home/[USER]", text)
+    text = _QUOTED_PRIVATE_PATH_RE.sub(lambda m: f"{m[1]}[PATH]{m[1]}", text)
+    text = _HOME_UNIX_RE.sub("[PATH]", text)
     text = _HOME_WIN_RE.sub(lambda _m: r"C:\users\[USER]", text)
     text = _MOUNT_UNIX_RE.sub("/mnt/[MOUNT]", text)
     text = _MOUNT_WIN_RE.sub(lambda _m: r"Z:\[MOUNT]", text)
@@ -122,7 +127,7 @@ def _scrub_obj(obj):
     return obj
 
 
-def _sanitize_run_record(run: dict, has_log: bool = False, shot_names: list[str] | None = None) -> dict:
+def _sanitize_run_record(run: dict, has_log: bool = False, shot_names: list[str] | None = None, has_frames: bool = False) -> dict:
     clean = _scrub_obj(copy.deepcopy(run))
     clean["log_path"] = "play.log" if has_log else ""
     attachments = clean.setdefault("attachments", {})
@@ -131,6 +136,8 @@ def _sanitize_run_record(run: dict, has_log: bool = False, shot_names: list[str]
         attachments["has_4k_evidence"] = len(shot_names) > 0
     elif isinstance(attachments.get("screenshots"), list):
         attachments["screenshots"] = [f"screenshots/{Path(s).name}" for s in attachments["screenshots"]]
+    if frames := attachments.get("mangohud"):
+        frames["path"] = "mangohud-frames.csv" if has_frames else ""
     clean.setdefault("repo_url", FORK_REPO_URL)
     return clean
 
@@ -147,6 +154,8 @@ def format_markdown_report(run: dict) -> str:
     repo_str = f"[{repo_url}]({repo_url})" + (f" (`{commit}`)" if commit else "")
     stack_parts = [p for p in (hw.get("driver"), hw.get("kernel") and f"Kernel {hw['kernel']}", hw.get("proton"), hw.get("vkd3d") and f"vkd3d {hw['vkd3d']}", hw.get("display_session")) if p]
     stack_line = f"- **Linux Stack:** {' | '.join(stack_parts)}\n" if stack_parts else ""
+    mango = run.get("attachments", {}).get("mangohud", {})
+    mango_line = f"- **MangoHud:** {mango['frames']} frames over {mango['duration_secs']} s in-world\n" if mango else ""
     return (
         f"### VODKA Linux + AMD — PortWatch Lab Report (`{run.get('id', 'unknown')}`)\n"
         f"- **Preset:** `{run.get('preset', 'custom')}` | **Layer:** `{run.get('layer_version', 'vodka-linux-amd')}` | **Repo:** {repo_str}\n"
@@ -154,6 +163,7 @@ def format_markdown_report(run: dict) -> str:
         f"{stack_line}"
         f"- **Settings:** {cfg.get('resolution', '?')} | {cfg.get('display', '?')} | {cfg.get('upscaler', '?')} | FG: {cfg.get('frame_gen', 'Off')} | RT: {cfg.get('ray_tracing', 'HW-RT')}\n"
         f"- **Overall Performance:** **{perf.get('avg_fps', '?')} avg FPS** | **1% Low: {perf.get('p1_low_fps', '?')} FPS** | **0.1% Low: {perf.get('p01_low_fps', '?')} FPS** | Avg Frame: {perf.get('avg_frametime_ms', '?')} ms\n"
+        f"{mango_line}"
         f"- **Static Baseline:** {static.get('avg_fps', '?')} avg FPS (1% Low: {static.get('p1_low_fps', '?')}, 0.1% Low: {static.get('p01_low_fps', '?')}, Med Present: {static.get('median_present_ms', '?')} ms)\n"
         f"- **360° Camera Spin:** {spin.get('avg_fps', '?')} avg FPS (1% Low: {spin.get('p1_low_fps', '?')}, 0.1% Low: {spin.get('p01_low_fps', '?')}, P99 Present: {spin.get('p99_present_ms', '?')} ms)\n"
         f"- **Stability:** Exit `{stab.get('exit_code', 0)}` | Critical Errors: `{stab.get('critical_errors', 0)}` | Untranslated Shaders: `{stab.get('untranslated_shaders', 0)}` | Quad-Mask Missing: `{stab.get('quad_mask_missing', 0)}`\n"
@@ -176,12 +186,18 @@ def export_sanitized_zip(run: dict, exports_dir: Path) -> Path:
         sp = Path(shot)
         if sp.is_file():
             valid_shots.append(sp)
-    clean_run = _sanitize_run_record(run, has_log=bool(scrubbed_log), shot_names=[sp.name for sp in valid_shots])
+    frame_path = run.get("attachments", {}).get("mangohud", {}).get("path")
+    frames = Path(frame_path).read_text(encoding="utf-8", errors="replace") if frame_path and Path(frame_path).is_file() else ""
+    clean_run = _sanitize_run_record(
+        run, has_log=bool(scrubbed_log), shot_names=[sp.name for sp in valid_shots], has_frames=bool(frames)
+    )
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("lab_run.json", json.dumps(clean_run, indent=2))
         zf.writestr("report.md", format_markdown_report(clean_run))
         if scrubbed_log:
             zf.writestr("play.log", scrubbed_log)
+        if frames:
+            zf.writestr("mangohud-frames.csv", scrub_log_text(frames))
         for sp in valid_shots:
             zf.write(sp, arcname=f"screenshots/{sp.name}")
     return zip_path

@@ -3379,7 +3379,7 @@ pub(crate) fn line(frames: f64) {
     lie_line(frames);
     let rebar = REBAR_STATS.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames);
     if rebar[0] > 0.0 || rebar[1] > 0.0 {
-        tracing::debug!(
+        tracing::info!(
             "the fed graphics heap direct ReBAR per frame: {:.1} flushes, {:.1} bursts ({:.2} MB), 0 copy-queue submits",
             rebar[0],
             rebar[1],

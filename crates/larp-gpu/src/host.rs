@@ -14651,8 +14651,7 @@ impl Host {
                 unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
-            // The picture: the first plane, then the others over it. With
-            // planes drawn, a saved frame is read from the picture.
+            // The picture: the first plane, then the others over it.
             let drawn = !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
@@ -14672,16 +14671,6 @@ impl Host {
                     crate::planes::record(self, list, &back, size, format, &plane.0.texture, plane.1, true);
                 }
             }
-            let capture = crate::capture::wanted(frame)
-                .then(|| {
-                    if drawn && !crate::capture::scene_only() {
-                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                        crate::capture::read_back(&self.device, list, &back)
-                    } else {
-                        crate::capture::read_back(&self.device, list, texture)
-                    }
-                })
-                .flatten();
             // The layer's panel over the frame, if one shows (expects and leaves `back` in COPY_DEST).
             // When the overlay is hidden, skip the redundant `state -> COPY_DEST` barrier and
             // transition directly `state -> PRESENT` below.
@@ -14693,6 +14682,18 @@ impl Host {
             } else {
                 None
             };
+            // Evidence captures include the performance panel. Scene-only captures
+            // still read the original plane.
+            let capture = crate::capture::wanted(frame)
+                .then(|| {
+                    if (drawn || overlay.is_some()) && !crate::capture::scene_only() {
+                        to(&mut state, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                        crate::capture::read_back(&self.device, list, &back)
+                    } else {
+                        crate::capture::read_back(&self.device, list, texture)
+                    }
+                })
+                .flatten();
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.

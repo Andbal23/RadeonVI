@@ -15,13 +15,17 @@ Features:
 from __future__ import annotations
 
 import argparse
+import csv
 import fcntl
 import json
+import math
 import os
 import platform
 import re
 import shutil
 import signal
+import socket
+import statistics
 import struct
 import subprocess
 import sys
@@ -68,7 +72,7 @@ FPS_RE = re.compile(
 PRESENT_RE = re.compile(
     r"times between presents over \d+ frames:\s+shortest (?P<min>\d+\.\d+) ms, median (?P<med>\d+\.\d+), 95th percentile (?P<p95>\d+\.\d+), 99th (?P<p99>\d+\.\d+), longest (?P<max>\d+\.\d+)"
 )
-CRITICAL_RE = re.compile(r"ACO ERROR|GPUVM|device removed|0x887A0005|sparse residency|unhandled exception|panic!")
+CRITICAL_RE = re.compile(r"ACO ERROR|GPUVM|device[ _](removed|lost|hung)|0x887A0005|sparse residency|unhandled exception|panic!", re.IGNORECASE)
 
 
 class UInputDevice:
@@ -135,6 +139,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--profile", action="store_true", help="Enable LARP_CARD_TIMES=1 GPU breakdown")
     p.add_argument("--no-overlay", action="store_true", help="Hide the live on-screen FPS/1%%/0.1%% overlay")
     p.add_argument("--capture-screenshots", action="store_true", help="Capture full-res 4K screenshots via LARP_CAPTURE during static & spin")
+    p.add_argument("--portwatch-evidence", action="store_true", help="Record at least 60 seconds of in-world, per-frame MangoHud telemetry and 4K screenshots")
     p.add_argument("--fps-cap", type=int, default=60, help="Frame-rate cap (default: 60)")
     p.add_argument("--upscaler", default=None, choices=["off", "fsr", "xess", "dlss"])
     p.add_argument("--mode", default=None, choices=["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"])
@@ -166,6 +171,14 @@ def parse_args() -> argparse.Namespace:
         args.fg = preset_defaults[4]
     if args.preset == "portwatch-rt":
         args.capture_screenshots = True
+    if args.portwatch_evidence:
+        if (args.preset, args.res, args.hdr, args.upscaler, args.mode, args.fg) != (
+            "portwatch-rt", "--4k", "--hdr", "fsr", "quality", "off"
+        ) or args.no_overlay:
+            p.error("--portwatch-evidence requires the 4K HDR10 portwatch-rt defaults and an overlay")
+        if not shutil.which("mangohud"):
+            p.error("--portwatch-evidence requires MangoHud")
+        args.settle_secs = max(args.settle_secs, 70 - args.spin_secs)
     return args
 
 
@@ -487,6 +500,46 @@ def update_status_fps(overall: dict, path_label: str) -> None:
         print(f"warning: could not update status file {path}: {e}", file=sys.stderr)
 
 
+def mango_start(control: str) -> None:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+        conn.settimeout(2)
+        conn.connect("\0" + control)
+        conn.recv(4096)
+        conn.sendall(b":logging=1;")
+
+
+def mango_frames(path: Path) -> dict:
+    with path.open(encoding="utf-8", errors="replace", newline="") as fh:
+        rows = csv.reader(fh)
+        header = next((row for row in rows if {"frametime", "elapsed"} <= set(row)), None)
+        if header is None:
+            return {}
+        frametime, elapsed = header.index("frametime"), header.index("elapsed")
+        samples = []
+        for row in rows:
+            try:
+                ms, ns = float(row[frametime]), int(row[elapsed])
+            except (ValueError, IndexError):
+                continue
+            if ms > 0 and math.isfinite(ms) and ns >= 0:
+                samples.append((ns, ms))
+    if not samples:
+        return {}
+    duration = (samples[-1][0] - samples[0][0]) / 1e9
+    if duration < 60:
+        return {}
+    slowest = sorted((ms for _, ms in samples), reverse=True)
+    avg_ms = statistics.fmean(slowest)
+    return {
+        "duration_secs": round(duration, 3),
+        "frames": len(samples),
+        "avg_fps": round(1000 / avg_ms, 2),
+        "avg_ms": round(avg_ms, 2),
+        "p1_low_fps": round(1000 / statistics.fmean(slowest[:math.ceil(len(slowest) * .01)]), 2),
+        "p01_low_fps": round(1000 / statistics.fmean(slowest[:math.ceil(len(slowest) * .001)]), 2),
+    }
+
+
 def main() -> int:
     args = parse_args()
     root = Path(__file__).resolve().parent.parent
@@ -527,6 +580,24 @@ def main() -> int:
     cmd = [str(run_sh), args.res, args.hdr, "--log", str(log_path)]
     if args.profile:
         cmd.append("--card-times")
+
+    mango_tmp = None
+    mango_control = ""
+    if args.portwatch_evidence:
+        mango_tmp = tempfile.TemporaryDirectory(prefix="vodka_mango_")
+        mango_dir = Path(mango_tmp.name)
+        mango_control = "vodka-portwatch-" + uuid.uuid4().hex
+        config = mango_dir / "MangoHud.conf"
+        config.write_text(
+            (root / "config" / "mangohud.conf").read_text(encoding="utf-8")
+            + f"\ncontrol={mango_control}\noutput_folder={mango_dir}\nlog_interval=0\nlog_duration=65\n",
+            encoding="utf-8",
+        )
+        env.pop("MANGOHUD_CONFIG", None)
+        env["MANGOHUD_CONFIGFILE"] = str(config)
+        env["LARP_CAPTURE_SCENE"] = "0"
+        env["LARP_PERF_OVERLAY"] = "1"
+        cmd.append("--hud")
 
     started_at = int(time.time())
     print(f"==> Starting auto-bench (preset={args.preset}): {' '.join(cmd)}")
@@ -574,6 +645,11 @@ def main() -> int:
                 if m := FPS_RE.search(line):
                     draws = int(m.group("draws"))
                     if draws >= 1000 and not in_world:
+                        if mango_control:
+                            try:
+                                mango_start(mango_control)
+                            except OSError as e:
+                                print(f"warning: could not start in-world MangoHud recording: {e}", file=sys.stderr)
                         in_world = True
                         phase = "static"
                         phase_start = now
@@ -632,16 +708,36 @@ def main() -> int:
     ended_at = int(time.time())
     run_id = f"lab-{ended_at}-{uuid.uuid4().hex[:6]}"
     saved_shots: list[str] = []
+    shot_dir = resolve_data_dir(root) / "screenshots" / run_id
     if cap_dir and cap_dir.exists():
         pngs = sorted(cap_dir.glob("frame-*.png"))
+        if args.portwatch_evidence:
+            valid_pngs = []
+            dimensions = struct.pack(">II", 3840, 2160)
+            for path in pngs:
+                with path.open("rb") as fh:
+                    header = fh.read(24)
+                if header[:8] == b"\x89PNG\r\n\x1a\n" and header[16:24] == dimensions:
+                    valid_pngs.append(path)
+            pngs = valid_pngs
         if pngs:
-            shot_dir = resolve_data_dir(root) / "screenshots" / run_id
             shot_dir.mkdir(parents=True, exist_ok=True)
             for p in pngs:
                 dst = shot_dir / p.name
                 shutil.copy2(p, dst)
                 saved_shots.append(str(dst))
         shutil.rmtree(cap_dir, ignore_errors=True)
+
+    mango = {}
+    if mango_tmp:
+        for csv_path in sorted(mango_dir.glob("*.csv")):
+            if mango := mango_frames(csv_path):
+                shot_dir.mkdir(parents=True, exist_ok=True)
+                dest = shot_dir / "mangohud-frames.csv"
+                shutil.copy2(csv_path, dest)
+                mango["path"] = str(dest)
+                break
+        mango_tmp.cleanup()
 
     static_sum = summarize_phase(static_lines)
     spin_sum = summarize_phase(spin_lines)
@@ -653,6 +749,7 @@ def main() -> int:
     all_lines = static_lines + spin_lines
     overall = summarize_phase(all_lines)
     report = {
+        "run_id": run_id,
         "preset": args.preset,
         "repo_url": git_meta["repo_url"],
         "git_commit": git_meta["git_commit"],
@@ -668,13 +765,26 @@ def main() -> int:
         "screenshots": saved_shots,
         "hardware": hw,
         "health": health,
+        "mangohud": mango,
         "overall": overall,
         "static": static_sum,
         "spin": spin_sum,
     }
     Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    if in_world:
+    evidence_ok = not args.portwatch_evidence or bool(
+        mango and saved_shots and health["hdr_active"] and not health["fg_active"]
+        and not health["critical_errors"] and not health["untranslated_shaders"]
+        and static_sum["samples"] and spin_sum["samples"] and exit_code == 0
+    )
+    if not evidence_ok:
+        print("error: PortWatch evidence requires a clean HDR10 run, 4K screenshots and at least 60 seconds of MangoHud frames", file=sys.stderr)
+    if in_world and evidence_ok:
+        performance = mango or overall
+        lab_log = log_path
+        if args.portwatch_evidence:
+            lab_log = shot_dir / "play.log"
+            shutil.copy2(log_path, lab_log)
         lab_record = {
             "id": run_id,
             "started_at": started_at,
@@ -694,14 +804,14 @@ def main() -> int:
                 "ray_tracing": "HW-RT",
             },
             "performance": {
-                "source": "vodka-autobench",
-                "session_duration_secs": ended_at - started_at,
-                "avg_fps": overall["avg_fps"],
-                "p1_low_fps": overall["p1_low_fps"],
-                "p01_low_fps": overall["p01_low_fps"],
+                "source": "mangohud-frames" if mango else "vodka-autobench",
+                "session_duration_secs": mango.get("duration_secs", ended_at - started_at),
+                "avg_fps": performance["avg_fps"],
+                "p1_low_fps": performance["p1_low_fps"],
+                "p01_low_fps": performance["p01_low_fps"],
                 "min_fps": overall["min_fps"],
                 "max_fps": overall["max_fps"],
-                "avg_frametime_ms": overall["avg_ms"],
+                "avg_frametime_ms": performance["avg_ms"],
                 "cpu_submit_ms": overall["avg_prep_ms"],
                 "avg_draws_per_frame": overall["avg_draws"],
                 "static": static_sum,
@@ -717,9 +827,11 @@ def main() -> int:
                 "screenshots": saved_shots,
                 "has_4k_evidence": len(saved_shots) > 0,
             },
-            "log_path": str(log_path),
+            "log_path": str(lab_log),
         }
-        update_status_fps(overall, os.environ.get("VODKA_BACKEND", "wine+vkd3d"))
+        if mango:
+            lab_record["attachments"]["mangohud"] = mango
+        update_status_fps(performance, os.environ.get("VODKA_BACKEND", "wine+vkd3d"))
         # Experiment harnesses set VODKA_LAB_RECORD=0 so A/B runs do not push the
         # user's real PortWatch runs out of the 50-entry history.
         if os.environ.get("VODKA_LAB_RECORD", "1") != "0":
@@ -730,7 +842,7 @@ def main() -> int:
 
     print("==> Auto-Bench Report:")
     print(json.dumps(report, indent=2))
-    return 0 if in_world else 1
+    return 0 if in_world and evidence_ok else 1
 
 
 if __name__ == "__main__":

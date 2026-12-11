@@ -9,7 +9,8 @@ fi
 
 echo "==> VODKA Linux+AMD Log Verification: $log_file"
 
-err_count=$(grep -c -E "ACO ERROR|GPUVM|device removed|0x887A0005|sparse residency|unhandled exception|panic!" "$log_file" || true)
+critical_pattern='ACO ERROR|GPUVM|device[ _](removed|lost|hung)|0x887A0005|sparse residency|unhandled exception|panic!'
+err_count=$(grep -ciE "$critical_pattern" "$log_file" || true)
 echo "    Critical errors (ACO/GPUVM/0x887A0005/sparse/panic/crash): $err_count"
 
 build_line=$(grep -m1 "VODKA-BUILD-ID:" "$log_file" || true)
@@ -31,6 +32,11 @@ echo "    Untranslated Shaders: $untrans_count | Quad-Mask Missing: $quad_miss"
 
 fsr_line=$(grep "FSR: the title's upscaler context made" "$log_file" | tail -n1 || true)
 echo "    FSR Upscale: ${fsr_line:-not found}"
+fsr_time=$(grep -Eo 'layer: FSR upscale [0-9.]+' "$log_file" | tail -n1 || true)
+echo "    FSR GPU:     ${fsr_time:+${fsr_time#layer: FSR upscale } ms/frame}"
+
+rebar_line=$(grep -o 'the fed graphics heap direct ReBAR per frame:.*' "$log_file" | tail -n1 || true)
+echo "    Direct ReBAR: ${rebar_line:-no flush totals logged}"
 
 fg_ctx=$(grep "FSR frame generation: context made" "$log_file" | tail -n1 || true)
 echo "    FSR FG Ctx:  ${fg_ctx:-not found}"
@@ -39,10 +45,9 @@ fg_inputs=$(grep "frame generation: the first frame with inputs" "$log_file" | t
 echo "    FG Inputs:   ${fg_inputs:-not yet in-world}"
 
 hdr_dxgi=$(grep "HDR display output queried via DXGI" "$log_file" | tail -n1 || true)
-hdr_mode=$(grep "HDR mode: enabled (HDR10)" "$log_file" | tail -n1 || true)
 hdr_sc=$(grep "swap chain: HDR10" "$log_file" | tail -n1 || true)
 echo "    HDR DXGI:    ${hdr_dxgi:-not queried}"
-echo "    HDR SwapCh:  ${hdr_sc:-${hdr_mode:-SDR}}"
+echo "    HDR SwapCh:  ${hdr_sc:-HDR10 activation not logged}"
 
 world_fps=$(grep -E "fps,.*draws/frame" "$log_file" | grep -v "1 draws/frame\|4 draws/frame\|9 draws/frame\|11 draws/frame" | tail -n 5 || true)
 if [[ -n "$world_fps" ]]; then
@@ -55,7 +60,7 @@ fi
 
 if (( err_count > 0 )); then
     echo "==> FAIL: $err_count critical error(s) found:"
-    grep -E "ACO ERROR|GPUVM|device removed|0x887A0005|sparse residency|unhandled exception|panic!" "$log_file" | head -n 10
+    grep -im10 -E "$critical_pattern" "$log_file"
     exit 2
 fi
 echo "==> PASS: 0 critical GPU/shader/crash errors"
