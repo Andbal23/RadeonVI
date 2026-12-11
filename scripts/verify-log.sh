@@ -18,8 +18,16 @@ echo "    Build:       ${build_line:-not found}"
 replace_line=$(grep "shader_replace: using 2M-heap" "$log_file" | tail -n1 || true)
 echo "    2M Shaders:  ${replace_line:-not found}"
 
-mip_line=$(grep "LARP_MIP_BIAS:" "$log_file" | tail -n1 || true)
+mip_line=$(grep "LARP_MIP_BIAS:" "$log_file" | head -n1 || true)
+mip_sum=$(grep "LARP_MIP_BIAS:.*samplers;" "$log_file" | tail -n1 || true)
 echo "    Mip Bias:    ${mip_line:-not found}"
+if [[ -n "$mip_sum" ]]; then
+    echo "    Mip Summary: $mip_sum"
+fi
+
+untrans_count=$(grep -c "shader: does not translate" "$log_file" || true)
+quad_miss=$(grep -c "quad mask variant: none" "$log_file" || true)
+echo "    Untranslated Shaders: $untrans_count | Quad-Mask Missing: $quad_miss"
 
 fsr_line=$(grep "FSR: the title's upscaler context made" "$log_file" | tail -n1 || true)
 echo "    FSR Upscale: ${fsr_line:-not found}"

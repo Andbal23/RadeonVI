@@ -87,7 +87,10 @@ pub(crate) fn set_scale(ratio: Option<f32>) {
 
 fn render_ratio() -> Option<f32> {
     let bits = RENDER_RATIO.load(Relaxed);
-    (bits != 0).then(|| f32::from_bits(bits))
+    if bits != 0 {
+        return Some(f32::from_bits(bits));
+    }
+    crate::dlss::wanted().then(crate::dlss::render_ratio).flatten()
 }
 
 fn describe(mode: Mode) -> String {

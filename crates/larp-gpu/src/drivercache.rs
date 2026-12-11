@@ -10,8 +10,14 @@ const PAGE: usize = 4096;
 
 /// Seconds between looks and whether views are taken out; `None` off.
 fn switch() -> Option<(u64, bool)> {
-    let v = std::env::var("LARP_DRIVER_CACHE_TRIM").unwrap_or_else(|_| "1".to_owned());
-    match v.trim() {
+    let env = std::env::var("LARP_DRIVER_CACHE_TRIM").ok();
+    let v = match env.as_deref().map(str::trim) {
+        Some("0" | "off" | "false" | "no") => return None,
+        Some(s) if !s.is_empty() => s.to_owned(),
+        _ if larp_shader::emit::host_nvidia() => "1".to_owned(),
+        _ => return None,
+    };
+    match v.as_str() {
         "report" => Some((60, false)),
         "1" => Some((60, true)),
         s => s.parse::<u64>().ok().filter(|&n| n >= 2).map(|n| (n, true)),

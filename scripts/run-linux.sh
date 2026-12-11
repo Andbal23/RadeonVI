@@ -21,6 +21,7 @@ while [[ $# -gt 0 ]]; do
         --1440p) res_mode="1440p"; shift ;;
         --hdr) hdr_flag="1"; shift ;;
         --sdr) hdr_flag="0"; shift ;;
+        --card-times) export LARP_CARD_TIMES=1; shift ;;
         --log) log_file="${2:?--log requires a path}"; shift 2 ;;
         *) extra_args+=("$1"); shift ;;
     esac
@@ -91,7 +92,9 @@ mkdir -p "$WINEPREFIX"
 # Linux + AMD RADV stack
 export AMD_VULKAN_ICD=RADV
 export RADV_PERFTEST="${RADV_PERFTEST:-rt}"
-export RADV_EXPERIMENTAL="${RADV_EXPERIMENTAL:-transfer_queue}"
+if [[ -n "${RADV_EXPERIMENTAL:-}" ]]; then
+    export RADV_EXPERIMENTAL
+fi
 export radv_disable_dcc_stores="${radv_disable_dcc_stores:-true}"
 export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
 export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
@@ -188,6 +191,7 @@ export LARP_SEPARATE_UI_4K="${LARP_SEPARATE_UI_4K:-1}"
 export LARP_VSYNC="${LARP_VSYNC:-0}"
 export LARP_NO_TEARING="${LARP_NO_TEARING:-1}"
 export LARP_OPT_FEED_UNLOCKED="${LARP_OPT_FEED_UNLOCKED:-0}"
+export LARP_HEAP_GAP="${LARP_HEAP_GAP:-4096}"
 export LARP_ASYNC_COMPUTE="${LARP_ASYNC_COMPUTE:-1}"
 export LARP_AMD_GRAPHICS_REPLACE="${LARP_AMD_GRAPHICS_REPLACE:-1}"
 export LARP_MIP_BIAS="${LARP_MIP_BIAS:-auto-soft}"
@@ -197,10 +201,17 @@ export LARP_NO_LIVE_QUADS="${LARP_NO_LIVE_QUADS:-0}"
 export LARP_DEFER_LISTS="${LARP_DEFER_LISTS:-1}"
 export LARP_FAST_HEAP_TABLES="${LARP_FAST_HEAP_TABLES:-1}"
 export LARP_PIPELINE_HOLD="${LARP_PIPELINE_HOLD:-drawn}"
+export LARP_KEEP_DRAWN_PIPELINES="${LARP_KEEP_DRAWN_PIPELINES:-1}"
+export LARP_KEEP_GRAPHICS_PIPELINES="${LARP_KEEP_GRAPHICS_PIPELINES:-1}"
+export LARP_KEEP_WORLD_LOAD="${LARP_KEEP_WORLD_LOAD:-1}"
+export LARP_QUAD_PREWARM="${LARP_QUAD_PREWARM:-1}"
+export LARP_DRIVER_CACHE_TRIM="${LARP_DRIVER_CACHE_TRIM:-0}"
+export LARP_OPT_RELEASE_HELD="${LARP_OPT_RELEASE_HELD:-1}"
 export LARP_GUARD_HOT="${LARP_GUARD_HOT:-40}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-10}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_PIPELINE_WORKERS="${LARP_PIPELINE_WORKERS:-12}"
+export LARP_IN_WORLD_PIPELINE_WORKERS="${LARP_IN_WORLD_PIPELINE_WORKERS:-3}"
 export LARP_PIPELINE_BACKGROUND_THREADS="${LARP_PIPELINE_BACKGROUND_THREADS:-6}"
 
 # Auto-detect dedicated VRAM headroom so VODKA trims caches before spilling into shared RAM
