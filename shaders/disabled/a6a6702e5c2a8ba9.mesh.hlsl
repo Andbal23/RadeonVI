@@ -20,10 +20,8 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 ByteAddressBuffer vb       : register(t3,   space1);
 SamplerState      s_static : register(s0,   space0);
 
-static const uint VIEW_TITLE_LIMIT = 606782u;
-static const uint HEAP_VIEW_SLOT   = 606783u;
-static const uint NULL_VIEW_SLOT   = 999999u;
-static const uint SHIFT_MAX_SLOT   = 2097151u;
+#include "view_heap_layout.hlsli"
+
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 
 static const float INV_255   = 0.00392156886f;
@@ -69,7 +67,7 @@ RawBuf open_raw_word(uint w)
 {
     bool isHi = (asint(w) < 0);
     uint idx  = isHi ? HEAP_VIEW_SLOT : w;
-    uint sh   = t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2);
+    uint sh   = t_shifts.Load(min(w, NULL_SLOT) << 2);
     RawBuf r;
     r.buf  = ResourceDescriptorHeap[idx];
     r.base = isHi ? (w << 4) : sh;

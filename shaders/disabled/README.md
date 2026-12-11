@@ -8,8 +8,9 @@ its own translated shader for these hashes instead.
 - `a6a6702e5c2a8ba9` ground cover
 - `b7a81f5b96f4ca93` PBR meshlet shader (removed with the others in the user test that cleared the bug; not shown to be faulty)
 
-Known bug (foliage_mesh_common.hlsli and a6a6702e): in packed meshlet groups (`packShift != 0`) the
-meshlet is chosen from the vertex-side index `subV`, but the triangle side indexes that meshlet's
-triangle list with `localP`/`subP`, and strides use each meshlet's own counts instead of the pack
-counts. Triangles then join vertices of the wrong meshlet. Fix that, verify against the translated
-shader (LARP_SHADER_SAVE) at the gas station with plants, and only then move a file back to `../replace/`.
+The three foliage replacements use the shared view-heap layout when compiled with `-I shaders/replace`.
+That selects the correct heap-view and null slots for both the 1M and 2M builds.
+
+Packed meshlet handling still needs validation. The translated ground-cover shader also chooses
+the descriptor from the vertex-side slot and uses its counts when forming primitive indices. Compare
+the replacement and translated shader in a matching foliage scene before returning a file to `../replace/`.
