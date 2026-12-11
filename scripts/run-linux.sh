@@ -179,7 +179,7 @@ else
     export LARP_HDR=0
 fi
 
-export VKD3D_CONFIG="${VKD3D_CONFIG:-$vkd3d_cfg}"
+export VKD3D_CONFIG="${VKD3D_CONFIG:-$vkd3d_cfg}${VKD3D_CONFIG_EXTRA:+,$VKD3D_CONFIG_EXTRA}"
 
 # Optional MangoHud overlay (Vulkan layer): FPS, 1%/0.1% lows, frame times, GPU stats.
 if [[ "$hud_flag" == "1" ]]; then

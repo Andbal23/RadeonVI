@@ -63,7 +63,7 @@ def run_once(args: argparse.Namespace, env: dict[str, str], out_dir: Path, idx: 
     report = out_dir / f"run{idx}.json"
     log = out_dir / f"run{idx}.log"
     cmd = [sys.executable, "-u", str(ROOT / "scripts" / "auto-bench.py"), "--preset", args.preset,
-           "--settle-secs", str(args.settle_secs), "--spin-secs", str(args.spin_secs),
+           "--settle-secs", str(args.settle_secs), "--spin-secs", str(args.spin_secs), "--timeout", str(args.timeout),
            "--log", str(log), "--report", str(report)]
     if args.profile:
         cmd.append("--profile")
@@ -163,7 +163,10 @@ def cmd_compare(args: argparse.Namespace) -> int:
                 continue
             d = y["mean"] - x["mean"]
             se = math.sqrt(x["sd"] ** 2 / x["n"] + y["sd"] ** 2 / y["n"])
-            verdict = "REAL" if se > 0 and abs(d) > 2 * se else ("n<2" if x["n"] < 2 or y["n"] < 2 else "noise")
+            if min(x["n"], y["n"]) < 2:
+                verdict = "n<2"
+            else:
+                verdict = "REAL" if se > 0 and abs(d) > 2 * se else "noise"
             pct = 100 * d / x["mean"] if x["mean"] else 0.0
             print(f"  {ph:8s} {m:12s} {d:+6.2f} ({pct:+5.1f}%)  [{verdict}]")
     return 0
@@ -190,6 +193,7 @@ def main() -> int:
     r.add_argument("--no-overlay", action="store_true")
     r.add_argument("--settle-secs", type=int, default=25)
     r.add_argument("--spin-secs", type=int, default=25)
+    r.add_argument("--timeout", type=int, default=900, help="maximum seconds to reach the world in each run")
     r.add_argument("--cooldown", type=int, default=20, help="seconds between runs (GPU temperature)")
     r.add_argument("--max-load", type=float, default=3.0)
     r.set_defaults(func=cmd_run)
