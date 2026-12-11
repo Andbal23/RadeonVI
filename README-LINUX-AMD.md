@@ -1,7 +1,7 @@
-# VODKA Linux + AMD (RDNA 2 / RDNA 3) Edition
+# RadeonVI (`vodka-linux-amd`) — Linux + AMD Technical Architecture
 
-> **Repository:** [`https://github.com/Andbal23/vodka`](https://github.com/Andbal23/vodka) — Linux + AMD fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`), licensed under **GPL-3.0-or-later**.  
-> **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).**  
+> **Repository:** [`https://github.com/Andbal23/vodka`](https://github.com/Andbal23/vodka) · **[Back to Overview](README.md)** · **[☕ Buy Me a Coffee](https://www.buymeacoffee.com/andbal)** · **[❤️ Ko-fi](https://ko-fi.com/andbal)**  
+> **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).** Fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`), licensed under **GPL-3.0-or-later**.  
 > Delivers **Xbox Series X** visual parity, **0 critical GPU/shader errors**, native **10-bit HDR10** output, **FSR 3.1.6** upscaling & frame generation, a native **GTK4 + Libadwaita desktop launcher** with **PortWatch Labs** integration ([`playability.minixs.dev`](https://playability.minixs.dev) & [`4lwayz/portwatch-vi`](https://github.com/4lwayz/portwatch-vi)), and automated hands-free `/dev/uinput` 360° benchmarking.
 
 ---

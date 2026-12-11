@@ -1,0 +1,87 @@
+<svg width="1000" height="280" viewBox="0 0 1000 280" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090714"/>
+      <stop offset="50%" stop-color="#110b1f"/>
+      <stop offset="100%" stop-color="#0a121e"/>
+    </linearGradient>
+    <radialGradient id="glowRed" cx="15%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#ed1c24" stop-opacity="0.38"/>
+      <stop offset="100%" stop-color="#ed1c24" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowPink" cx="55%" cy="22%" r="36%">
+      <stop offset="0%" stop-color="#ec4899" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#ec4899" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowCyan" cx="85%" cy="72%" r="40%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#06b6d4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#ff3b4e"/>
+      <stop offset="52%" stop-color="#f472b6"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="cardFill" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.02"/>
+    </linearGradient>
+    <linearGradient id="cardBorder" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#ff3b4e" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#f472b6" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#22d3ee" stop-opacity="0.40"/>
+    </linearGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#ffffff" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1000" height="280" rx="18" fill="url(#bg)"/>
+  <rect width="1000" height="280" rx="18" fill="url(#grid)"/>
+  <rect width="1000" height="280" rx="18" fill="url(#glowRed)"/>
+  <rect width="1000" height="280" rx="18" fill="url(#glowPink)"/>
+  <rect width="1000" height="280" rx="18" fill="url(#glowCyan)"/>
+
+  <!-- Inner card frame -->
+  <rect x="18" y="18" width="964" height="244" rx="14" fill="url(#cardFill)" stroke="url(#cardBorder)" stroke-width="1.2"/>
+
+  <!-- Left geometric RDNA emblem -->
+  <g transform="translate(64, 72)">
+    <rect x="0" y="0" width="128" height="128" rx="22" fill="#0d0a1a" stroke="url(#cardBorder)" stroke-width="1.5"/>
+    <!-- Stacked RDNA arrow / prism geometry -->
+    <polygon points="34,30 94,30 78,46 50,46 50,74 34,90" fill="#ff3b4e"/>
+    <polygon points="94,34 94,94 78,78 78,50" fill="#22d3ee"/>
+    <polygon points="38,94 94,94 78,78 54,78" fill="#f472b6" opacity="0.9"/>
+    <circle cx="64" cy="64" r="5" fill="#ffffff"/>
+  </g>
+
+  <!-- Title & subtitle -->
+  <text x="224" y="114" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="56" font-weight="800" letter-spacing="-1.5" fill="#ffffff">
+    Radeon<tspan fill="url(#accentGrad)">VI</tspan>
+  </text>
+
+  <text x="226" y="148" font-family="Inter, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="18" font-weight="500" fill="#cbd5e1">
+    Linux + AMD RDNA 2 / RDNA 3 Xbox Series Compatibility &amp; Performance Engine
+  </text>
+
+  <!-- Accent divider -->
+  <rect x="226" y="166" width="520" height="2" rx="1" fill="url(#accentGrad)" opacity="0.75"/>
+
+  <!-- Tech pills -->
+  <g font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">
+    <rect x="226" y="184" width="112" height="28" rx="8" fill="#171126" stroke="#ff3b4e" stroke-opacity="0.5"/>
+    <text x="282" y="202" text-anchor="middle" fill="#fda4af">MESA RADV</text>
+
+    <rect x="348" y="184" width="124" height="28" rx="8" fill="#171126" stroke="#f472b6" stroke-opacity="0.5"/>
+    <text x="410" y="202" text-anchor="middle" fill="#fbcfe8">WAYLAND HDR10</text>
+
+    <rect x="482" y="184" width="108" height="28" rx="8" fill="#171126" stroke="#22d3ee" stroke-opacity="0.5"/>
+    <text x="536" y="202" text-anchor="middle" fill="#a5f3fc">FSR 3.1.6</text>
+
+    <rect x="600" y="184" width="126" height="28" rx="8" fill="#171126" stroke="#a78bfa" stroke-opacity="0.5"/>
+    <text x="663" y="202" text-anchor="middle" fill="#ddd6fe">104 2M SHADERS</text>
+
+    <rect x="736" y="184" width="116" height="28" rx="8" fill="#171126" stroke="#34d399" stroke-opacity="0.5"/>
+    <text x="794" y="202" text-anchor="middle" fill="#a7f3d0">GTK4 LAUNCHER</text>
+  </g>
+</svg>
