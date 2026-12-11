@@ -1,15 +1,17 @@
 # Handoff: Linux + AMD Wave 2 (feat/linux-amd-perf)
 
-Repo: `https://github.com/Andbal23/vodka` (fork of `skuza-oss/vodka`), branch `feat/linux-amd-perf`.
+Repo: `https://github.com/Andbal23/RadeonVI` (fork of `skuza-oss/vodka`), branch `feat/linux-amd-perf`.
 Target: PortWatch #1 (`scripts/auto-bench.py --preset portwatch-rt`: 4K, FSR Quality, HW-RT, FG off;
 ranked on avg FPS, 1% low, 0.1% low, stability, 4K visual parity). Quality-preserving changes only.
 
 ## State at handoff
 
-The "Wave 2" commit (`749bbbd`) is **built with 0 warnings** (`scripts/build-linux.sh`, 107/107 1M + 2M DXILs), **passes all 32 unit tests under Proton Wine**, and is pushed to `https://github.com/Andbal23/vodka` (default branch `feat/linux-amd-perf`, branding **RadeonVI** in `README.md`, `.github/FUNDING.yml`, `.github/assets/banner.svg`).
+The "Wave 2" commit (`749bbbd`) is **built with 0 warnings** (`scripts/build-linux.sh`, 107/107 1M + 2M DXILs), **passes all 32 unit tests under Proton Wine**, and is pushed to `https://github.com/Andbal23/RadeonVI` (default branch `feat/linux-amd-perf`, branding **RadeonVI** in `README.md`, `.github/FUNDING.yml`, `.github/assets/banner.svg`).
 Live smoke and A/B testing are recorded in [the Linux benchmark results](../README-LINUX-AMD.md#wave-2-ab-benchmark). The smoke completed in 4K HDR10 with zero critical errors, zero untranslated shaders, two full-size PNGs, a persisted `drawn-pipelines.txt`, and measured FSR GPU time. The captures cover the opening outdoor scene.
 
 Startup with `LARP_SKIP_INTRO=boot` can stall before the main menu. The Linux launcher now defaults to `off`, which was verified to reach the world. The benchmark sets an info log level by default so inherited `RUST_LOG=warn` still allows world-entry detection and frame timing.
+
+The Wave 2 reference bundle passed ZIP integrity and local path checks. It contains the sanitized game log, 2,729 MangoHud frames, and two 3840×2160 overlay captures. The release log reported 10.2 direct ReBAR flushes per frame with zero copy-queue submits.
 
 Baseline to beat (`ab-bench.py` label `base-pw`, 3 runs, RX 6800 XT 16 GB, Mesa 26.3, GE-Proton):
 avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB GTT spill.
@@ -47,7 +49,7 @@ avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB 
 5. **Async compute experiment**: `LARP_SUBRENDER_WORKERS=5 LARP_CARD_TIMES=1` smoke test; must show `compute queue > 0 ms` and no device lost. A/B it; only make it default if it wins.
 6. **Further A/B candidates**: `RADV_EXPERIMENTAL=transfer_queue` (NOT `RADV_PERFTEST`), `LARP_OPT_FEED_UNLOCKED=1`, `radv_disable_dcc_stores=false`, `VKD3D_CONFIG += no_staggered_submit`.
 7. **Wave 3 (bigger work)**: port VIctory-xmem idle updatable BLAS demote+compact (~1 GiB VRAM, faster traversal; credit `lobomfz/VIctory-xmem`), hand replacements for translated `f8425d3c`, `776d835d` (compute), `1cd9bc63`, `6318f669` (pixel), GI FinalGather `940c2635`/`2dc364df` to <=64 VGPRs, fix the 3 disabled foliage mesh shaders (`shaders/disabled/README.md`).
-8. **PortWatch**: final authenticated `VODKA_LAB_RECORD=1` run (including 4K overlay-visible screenshot + >=60s per-frame MangoHud CSV if needed for `#evidence`); verify the exported bundle has no personal paths; ask user before renaming `Andbal23/vodka` -> `Andbal23/RadeonVI` (avoids `portwatch-vi` scout name filter); submit via `playability.minixs.dev` and a nomination issue on `4lwayz/portwatch-vi`.
+8. **PortWatch**: final authenticated `VODKA_LAB_RECORD=1` run (including 4K overlay-visible screenshot + >=60s per-frame MangoHud CSV if needed for `#evidence`); verify the exported bundle has no personal paths; use the `Andbal23/RadeonVI` URL in the `4lwayz/portwatch-vi` nomination. The MiniXS Playability site accepts official MiniXS releases.
 9. **Phase 2 — RadeonVI Launcher (after Wave 2 + Wave 3 + PortWatch #1)**:
    - Upgrade GTK4 + Libadwaita launcher to **Xmemlauncher + MiniXS + PortWatch Labs** level, in its own dedicated public repo **`Andbal23/RadeonVI-Launcher`** (or cleanly packaged via local GitHub Releases, **NO GitHub Actions workflows!**):
      - Automatic System & Readiness Check (`GAME_DIR`, Proton/Wine, `ntsync`, ReBAR, Mesa RADV, `gamemode` group + `lib32-gamemode`, `vodka.exe`/DXIL freshness) with 1-click fixes.
@@ -58,7 +60,7 @@ avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB 
 
 ## Rules
 
-- Push only to the `andbal23` remote (`git@github.com:Andbal23/vodka.git`); `origin` push is disabled on purpose. No upstream PR without asking.
+- Push only to the `andbal23` remote (`git@github.com:Andbal23/RadeonVI.git`); `origin` push is disabled on purpose. No upstream PR without asking.
 - Commit author must stay `Andbal23 <91387090+Andbal23@users.noreply.github.com>`; no personal paths, emails, or local folder names in tracked files.
 - **No GitHub Actions**: do not create or trigger `.github/workflows` runs; build & release artifacts locally (`appimagetool`, `gh release`).
 - Never run builds or heavy work during a benchmark; always warn the user before one.

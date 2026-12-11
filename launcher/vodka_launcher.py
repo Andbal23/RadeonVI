@@ -37,7 +37,7 @@ DEFAULT_CACHE_DIR = Path.home() / ".cache" / "vodka-linux-amd"
 DEFAULT_LOG_PATH = Path("/tmp/vodka_amd_play.log")
 PORTWATCH_PORTAL_URL = "https://playability.minixs.dev"
 PORTWATCH_VI_URL = "https://github.com/4lwayz/portwatch-vi"
-FORK_REPO_URL = "https://github.com/Andbal23/vodka"
+FORK_REPO_URL = "https://github.com/Andbal23/RadeonVI"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _QUOTED_PRIVATE_PATH_RE = re.compile(

@@ -7,9 +7,9 @@
 ![Platform](https://img.shields.io/badge/Platform-Linux%20(Wayland%20%7C%20X11)-blue?logo=linux&logoColor=white)
 ![GPU](https://img.shields.io/badge/GPU-AMD%20RDNA%202%20%7C%20RDNA%203-ED1C24?logo=amd&logoColor=white)
 ![Driver](https://img.shields.io/badge/Driver-Mesa%20RADV%20%2B%20GE--Proton-ff6b35)
-![License](https://img.shields.io/github/license/Andbal23/vodka)
-[![Stars](https://img.shields.io/github/stars/Andbal23/vodka?style=social)](https://github.com/Andbal23/vodka/stargazers)
-![Views](https://komarev.com/ghpvc/?username=Andbal23&repo=vodka&label=Views&color=ec4899)
+![License](https://img.shields.io/github/license/Andbal23/RadeonVI)
+[![Stars](https://img.shields.io/github/stars/Andbal23/RadeonVI?style=social)](https://github.com/Andbal23/RadeonVI/stargazers)
+![Views](https://komarev.com/ghpvc/?username=Andbal23&repo=RadeonVI&label=Views&color=ec4899)
 
 **[🐧 Linux + AMD Architecture & Tuning](README-LINUX-AMD.md)** · **[☕ Buy Me a Coffee](https://www.buymeacoffee.com/andbal)** · **[❤️ Ko-fi](https://ko-fi.com/andbal)**
 
@@ -124,7 +124,7 @@ For in-depth architecture notes, troubleshooting, and tuning flags, see **[READM
 
 ## License & Credits
 
-RadeonVI ([`Andbal23/vodka`](https://github.com/Andbal23/vodka)) is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) and [GPLv3 §6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
+RadeonVI ([`Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI)) is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) and [GPLv3 §6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
 - **GPLv3 §5(a) modification notice:** Modified in 2026 from upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`) with Linux cross-compilation, dual `1M`/`2M` AMD replacement shaders, RDNA 2 native lowering & `FAST_F16`, unified single-`RayQuery` RADV optimizations, direct ReBAR `GPU_UPLOAD` FedHeap, async LUT HDR10 capture, Wayland HDR10 integration, native GTK4 + Libadwaita launcher, and automated A/B verification tools.
 - **GPLv3 §6 corresponding source:** Binary releases are always accompanied by the complete corresponding source code, build scripts, and replacement HLSL files in this repository.

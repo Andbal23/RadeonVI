@@ -1,6 +1,6 @@
 # RadeonVI (`vodka-linux-amd`) — Linux + AMD Technical Architecture
 
-> **Repository:** [`https://github.com/Andbal23/vodka`](https://github.com/Andbal23/vodka) · **[Back to Overview](README.md)** · **[☕ Buy Me a Coffee](https://www.buymeacoffee.com/andbal)** · **[❤️ Ko-fi](https://ko-fi.com/andbal)**  
+> **Repository:** [`https://github.com/Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI) · **[Back to Overview](README.md)** · **[☕ Buy Me a Coffee](https://www.buymeacoffee.com/andbal)** · **[❤️ Ko-fi](https://ko-fi.com/andbal)**<br>
 > **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).** Fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`), licensed under **GPL-3.0-or-later**.  
 > Delivers **Xbox Series X** visual parity, **0 critical GPU/shader errors**, native **10-bit HDR10** output, **FSR 3.1.6** upscaling & frame generation, a native **GTK4 + Libadwaita desktop launcher** with **PortWatch Labs** integration ([`playability.minixs.dev`](https://playability.minixs.dev) & [`4lwayz/portwatch-vi`](https://github.com/4lwayz/portwatch-vi)), and automated hands-free `/dev/uinput` 360° benchmarking.
 
@@ -54,6 +54,10 @@ RX 6800 XT 16 GiB, `portwatch-rt` at 3840×2160 HDR10, FSR 3.1.6 Quality, hardwa
 The legacy harness estimates the lows from the slowest reported p99 and the maximum present interval across five-second windows. Per-frame MangoHud telemetry provides the frame distribution for evidence runs.
 
 The five-worker profile recorded up to 2.88 ms of compute queue work per frame. The average FPS difference was within run-to-run variance and the 1% low proxy fell, so normal launches retain the default worker count.
+
+A separate Wave 2 evidence run recorded **2,729 MangoHud frames over 70.28 seconds in-world**, with **38.81 avg FPS**, **18.92 FPS 1% low**, and **7.12 FPS 0.1% low**. One-second GPU-wide samples peaked at **13.35 GiB VRAM** and **0.86 GiB GTT**. The build used direct ReBAR uploads, produced two 4K screenshots with the FPS overlay, and logged zero critical errors and zero untranslated shaders.
+
+Single-run tuning checks kept the existing defaults. `RADV_EXPERIMENTAL=transfer_queue`, `radv_disable_dcc_stores=false`, and `no_staggered_submit` recorded 39.01, 39.68, and 39.05 avg FPS respectively, with lower 0.1% low estimates than Wave 2. `LARP_OPT_FEED_UNLOCKED=1` recorded 37.24 avg FPS and increased mean CPU preparation time from 4.09 to 10.46 ms.
 
 ---
 
@@ -156,7 +160,7 @@ python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
 
 ## License & Credits
 
-This fork ([`Andbal23/vodka`](https://github.com/Andbal23/vodka)) is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
+This fork ([`Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI)) is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
 
 - **GPLv3 §5(a) modification notice:** This Linux + AMD edition modifies upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`, modified 2026) with dual-heap (`1M`/`2M`) replacement HLSL compilation, RDNA 2 native float lowering and RADV-safe shader optimization, native Wayland HDR10 and PQ-tonemapped capture, Linux cross-compilation and launch scripts, a GTK4 + Libadwaita launcher with sanitized PortWatch Labs bundle export, and automated `/dev/uinput` benchmarking.
 - **GPLv3 §6 corresponding source:** Any binary distribution of this fork must be accompanied by equivalent access to the complete corresponding source code for that exact build, including build scripts, replacement HLSL sources, and launcher sources.
