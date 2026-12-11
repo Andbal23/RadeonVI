@@ -58,29 +58,32 @@ fi
 game_win="Z:${game_exe//\//\\}"
 
 # Locate Proton (GE-Proton or Proton - Experimental)
-proton_bin="${PROTON_BIN:-}"
-if [[ -z "$proton_bin" && -n "${PROTON_DIR:-}" && -x "$PROTON_DIR/proton" ]]; then
-    proton_bin="$PROTON_DIR/proton"
-fi
-if [[ -z "$proton_bin" ]]; then
+if [[ -z "${PROTON_DIR:-}" ]]; then
     for cand in \
-        "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton*/proton \
-        "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental/proton"; do
-        if [[ -x "$cand" ]]; then
-            proton_bin="$cand"
+        "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton* \
+        "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"; do
+        if [[ -x "$cand/files/bin/wine" ]]; then
+            PROTON_DIR="$cand"
             break
         fi
     done
 fi
-if [[ -z "$proton_bin" || ! -x "$proton_bin" ]]; then
-    echo "error: Proton binary not found. Set PROTON_DIR or PROTON_BIN." >&2
+wine_bin="${PROTON_DIR:+$PROTON_DIR/files/bin/wine}"
+if [[ -z "$wine_bin" || ! -x "$wine_bin" ]]; then
+    echo "error: Proton wine binary not found. Set PROTON_DIR." >&2
     exit 1
 fi
 
-# Wine / Proton prefix
+# Wine / Proton prefix (run wine directly so CUI stdout/stderr logs are preserved)
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}"
 export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/proton_compat}"
-mkdir -p "$STEAM_COMPAT_DATA_PATH"
+export WINEPREFIX="${WINEPREFIX:-$STEAM_COMPAT_DATA_PATH/pfx}"
+export WINESERVER="${WINESERVER:-$PROTON_DIR/files/bin/wineserver}"
+if [[ -d "$PROTON_DIR/files/lib/x86_64-linux-gnu" ]]; then
+    export LD_LIBRARY_PATH="$PROTON_DIR/files/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+export WINEDEBUG="${WINEDEBUG:--all}"
+mkdir -p "$WINEPREFIX"
 
 # Linux + AMD RADV stack
 export AMD_VULKAN_ICD=RADV
@@ -95,6 +98,14 @@ export SDL_JOYSTICK_DISABLE_UDEV="${SDL_JOYSTICK_DISABLE_UDEV:-1}"
 
 if [[ -n "${MESA_ICD:-}" && -f "$MESA_ICD" ]]; then
     export VK_DRIVER_FILES="$MESA_ICD"
+    export RADV_DEBUG="${RADV_DEBUG:-nosmemmitigation}"
+fi
+
+if [[ -z "${LSFG_PROCESS:-}" ]]; then
+    export DISABLE_LSFG=1
+fi
+if [[ -z "${LSFGVK_PROFILE:-}" ]]; then
+    export DISABLE_LSFGVK=1
 fi
 
 # Optional custom vkd3d-proton DLLs (e.g. VIctory-xmem's deps/vkd3d/build/libs)
@@ -103,7 +114,7 @@ dll_overrides="dxgi=n,b;d3dcompiler_47=n,b;amdxc64=d;winemenubuilder.exe=d"
 if [[ -n "${VKD3D_DLL_DIR:-}" && -f "$VKD3D_DLL_DIR/d3d12/d3d12.dll" && -f "$VKD3D_DLL_DIR/d3d12core/d3d12core.dll" ]]; then
     export WINEDLLPATH="$VKD3D_DLL_DIR/d3d12:$VKD3D_DLL_DIR/d3d12core${WINEDLLPATH:+:$WINEDLLPATH}"
     dll_overrides="d3d12=n;d3d12core=n;$dll_overrides"
-    vkd3d_cfg="$vkd3d_cfg,memory_allocator_skip_image_heap_clear,no_default_heap_robustness"
+    vkd3d_cfg="$vkd3d_cfg,memory_allocator_skip_image_heap_clear"
 fi
 export VKD3D_CONFIG="${VKD3D_CONFIG:-$vkd3d_cfg}"
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-$dll_overrides}"
@@ -111,9 +122,11 @@ export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-$dll_overrides}"
 # Runtime data, cache, and upscaler/FG paths
 data_root="${LARP_DATA_LINUX:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/data}"
 cache_root="${LARP_CACHE_LINUX:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka-linux-amd}"
-mkdir -p "$data_root" "$cache_root"
+mkdir -p "$data_root" "$cache_root/mesa-cache" "$cache_root/vkd3d-cache"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-Z:${data_root//\//\\}}"
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-Z:${cache_root//\//\\}}"
+export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$cache_root/mesa-cache}"
+export VKD3D_SHADER_CACHE_PATH="${VKD3D_SHADER_CACHE_PATH:-$cache_root/vkd3d-cache}"
 
 runtime_dir="${VODKA_RUNTIME_DIR:-$root}"
 if [[ -z "${LARP_FSR_PATH:-}" && -d "$runtime_dir/fsr" ]]; then
@@ -122,8 +135,8 @@ fi
 if [[ -z "${LARP_XESS_PATH:-}" && -d "$runtime_dir/xess" ]]; then
     export LARP_XESS_PATH="Z:${runtime_dir//\//\\}\\xess"
 fi
-if [[ -z "${LARP_SDL3_PATH:-}" && -f "$runtime_dir/SDL3.dll" ]]; then
-    export LARP_SDL3_PATH="Z:${runtime_dir//\//\\}\\SDL3.dll"
+if [[ -z "${LARP_SDL_PATH:-}" && -f "$runtime_dir/SDL3.dll" ]]; then
+    export LARP_SDL_PATH="Z:${runtime_dir//\//\\}"
 fi
 
 # AMD RDNA 2 + Linux VODKA tuning
@@ -147,10 +160,10 @@ export LARP_PIPELINE_BACKGROUND_THREADS="${LARP_PIPELINE_BACKGROUND_THREADS:-6}"
 
 echo "==> Launching VODKA Linux+AMD ($LARP_RESOLUTION)"
 echo "    Exe:       $vodka_exe"
-echo "    Proton:    $proton_bin"
-echo "    Mesa ICD:  ${VK_DRIVER_FILES:-system}"
+echo "    Wine:      $wine_bin"
+echo "    Mesa ICD:  ${VK_DRIVER_FILES:-system} (RADV_DEBUG=${RADV_DEBUG:-default})"
 echo "    vkd3d:     ${VKD3D_DLL_DIR:-proton-builtin} ($VKD3D_CONFIG)"
 echo "    Log:       $log_file"
 
 : > "$log_file"
-exec "$proton_bin" run "$vodka_exe" run "$game_win" --execute --console series-x "${extra_args[@]}" >"$log_file" 2>&1
+exec "$wine_bin" "$vodka_exe" run "$game_win" --execute --console series-x "${extra_args[@]}" >"$log_file" 2>&1
