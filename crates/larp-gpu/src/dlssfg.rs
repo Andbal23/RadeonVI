@@ -485,6 +485,8 @@ pub(crate) struct Dispatched {
     /// when its depth is inverted) and its vertical field of view, radians.
     pub planes: [f32; 2],
     pub fov: f32,
+    pub frame_ms: f32,
+    pub meters: f32,
     pub depth_inverted: bool,
     pub depth_infinite: bool,
     pub vectors_jittered: bool,
@@ -510,6 +512,8 @@ struct Inputs {
     reset: bool,
     planes: [f32; 2],
     fov: f32,
+    frame_ms: f32,
+    meters: f32,
     depth_inverted: bool,
     depth_infinite: bool,
     vectors_jittered: bool,
@@ -683,6 +687,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         reset: d.reset,
         planes: d.planes,
         fov: d.fov,
+        frame_ms: d.frame_ms,
+        meters: d.meters,
         depth_inverted: d.depth_inverted,
         depth_infinite: d.depth_infinite,
         vectors_jittered: d.vectors_jittered,
@@ -1415,12 +1421,16 @@ pub(crate) fn present(
     {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::debug!(
+            tracing::info!(
                 camera = ?inputs.camera,
                 render = format_args!("{}x{}", inputs.render[0], inputs.render[1]),
                 motion_vectors = format_args!("{}x{} scale {} {}", inputs.vectors_size[0], inputs.vectors_size[1], inputs.vectors_scale[0], inputs.vectors_scale[1]),
                 jitter = format_args!("{} {}", inputs.jitter[0], inputs.jitter[1]),
                 depth_inverted = inputs.depth_inverted,
+                depth_infinite = inputs.depth_infinite,
+                frame_ms = inputs.frame_ms,
+                meters = inputs.meters,
+                planes = ?inputs.planes,
                 picture = format_args!("{}x{} format {}", size[0], size[1], format.0),
                 window = format_args!("{}x{}", window[0], window[1]),
                 planes_over = over.len(),
@@ -1454,7 +1464,11 @@ pub(crate) fn present(
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = if inputs.frame_ms > 0.0 && inputs.frame_ms.is_finite() {
+        inputs.frame_ms
+    } else {
+        p.step.as_secs_f32() * 1000.0
+    };
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(wanted).map(Arc::new));
@@ -1506,6 +1520,7 @@ pub(crate) fn present(
                     vectors_scale: inputs.vectors_scale,
                     planes: inputs.planes,
                     fov: inputs.fov,
+                    meters: inputs.meters,
                     frame_ms,
                     reset,
                     position,

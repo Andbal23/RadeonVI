@@ -8,6 +8,7 @@ A Linux + AMD RDNA 2 fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vo
    - Parameterized all 107 replacement HLSL shaders in `shaders/replace/` via `view_heap_layout.hlsli` (`HEAP_VIEW_SLOT = 1703935`, `NULL_SLOT = 2097151`, `TITLE_LIMIT = 1703934` on 2M heaps) instead of hardcoded NVIDIA 1M slots (`606783` / `999999`).
    - Compiled all 107 replacement HLSLs natively on Linux using Microsoft's Linux `dxc` (`apps/larp/build.rs`) into both `target/shader-replace/` and `target/shader-replace/heap-2097152/`.
    - Auto-selects `heap-2097152` at runtime in `crates/larp-gpu/src/shader_replace.rs` when the host descriptor heap holds 2,097,152 views (`RADV`), enabling all VODKA compute optimizations (including `CS_CloudDensityField`, `FinalGather`, `CS_GenerateMaterialMasks`, `CS_CalcRasterClassificationListCounts`) without out-of-bounds descriptor faults.
+   - Unlocks 8 safe NVIDIA-only retired graphics-stage replacements (`LARP_AMD_GRAPHICS_REPLACE=1`, default on on AMD: `PS_DeferredTextured`, `PS_DeferredTexturedStdNC`, `PS_CompositeIndirectDrawBlend`, zero-GS tiled-lighting/DoF vertex passes) while keeping ped pre-skinning & hair visibility shaders (`f841ad74`, `5bd95fde`, `2d0cace6`) on the bit-exact translated path so character faces stay clean (`usable=102`).
    - Compiles wave-independent 64/1024-thread shaders (`0908c3a85098c08c`, `a25ed0e3d4d521ba`, `eae3498e6553afa8`) with `[WaveSize(64)]` (`-DLARP_RDNA_WAVE64=1`) for native RDNA 2 wave execution.
 
 2. **RDNA 2 Native Float Lowering & RADV-Safe Shader Optimizer (`crates/larp-shader`)**
@@ -22,7 +23,8 @@ A Linux + AMD RDNA 2 fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vo
 
 3. **Hardware FSR 3.1 Selector & Frame Generation Stability (`crates/larp-gpu`, `crates/larp-hle`, `apps/larp`)**
    - Added `LARP_FSR_VERSION` and `LARP_FSR_FG_VERSION` (`ffxOverrideVersion` = `5` in `ffx.rs`, `fsr.rs`, `fsrfg.rs`), allowing `3.1` to select hardware FSR `3.1.6` / `3.1.7` on RDNA 2 instead of emulated FSR 4.
-   - Passed `DEPTH_INFINITE` (`1 << 4`) into `fsrfg::flags` to stabilize car-rear and horizon disocclusion in FSR Frame Generation.
+   - Passed `DEPTH_INFINITE` (`1 << 4`), the title's `viewSpaceToMetersFactor` (`meters`), and simulation `frame_ms` into `fsrfg::Prepare` to stabilize car-rear and horizon disocclusion in FSR Frame Generation.
+   - Enabled `LARP_MIP_BIAS` (`auto-soft`) under FSR (`fsr.rs::create` & `dispatch`), restoring Series X-grade texture sharpness when upscaling.
    - Added `LARP_SEPARATE_UI_4K` (default `1`) so `3840x2160` keeps the separate 4K HUD plane (`uiOverlay`) active and composited over generated frames instead of interpolating the minimap and bottom HUD.
 
 4. **Linux Build & Runner (`scripts/build-linux.sh`, `scripts/run-linux.sh`)**

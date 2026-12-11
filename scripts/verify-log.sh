@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+log_file="${1:-/tmp/vodka_amd_play.log}"
+if [[ ! -f "$log_file" ]]; then
+    echo "error: log file not found: $log_file" >&2
+    exit 1
+fi
+
+echo "==> VODKA Linux+AMD Log Verification: $log_file"
+
+err_count=$(grep -c -E "ACO ERROR|GPUVM|device removed|0x887A0005|sparse residency|unhandled exception|panic!" "$log_file" || true)
+echo "    Critical errors (ACO/GPUVM/0x887A0005/sparse/panic/crash): $err_count"
+
+build_line=$(grep -m1 "VODKA-BUILD-ID:" "$log_file" || true)
+echo "    Build:       ${build_line:-not found}"
+
+replace_line=$(grep "shader_replace: using 2M-heap" "$log_file" | tail -n1 || true)
+echo "    2M Shaders:  ${replace_line:-not found}"
+
+mip_line=$(grep "LARP_MIP_BIAS:" "$log_file" | tail -n1 || true)
+echo "    Mip Bias:    ${mip_line:-not found}"
+
+fsr_line=$(grep "FSR: the title's upscaler context made" "$log_file" | tail -n1 || true)
+echo "    FSR Upscale: ${fsr_line:-not found}"
+
+fg_ctx=$(grep "FSR frame generation: context made" "$log_file" | tail -n1 || true)
+echo "    FSR FG Ctx:  ${fg_ctx:-not found}"
+
+fg_inputs=$(grep "frame generation: the first frame with inputs" "$log_file" | tail -n1 || true)
+echo "    FG Inputs:   ${fg_inputs:-not yet in-world}"
+
+world_fps=$(grep -E "fps,.*draws/frame" "$log_file" | grep -v "1 draws/frame\|4 draws/frame\|9 draws/frame\|11 draws/frame" | tail -n 5 || true)
+if [[ -n "$world_fps" ]]; then
+    echo "    Recent In-World FPS:"
+    echo "$world_fps" | sed 's/^/      /'
+else
+    last_fps=$(grep "fps," "$log_file" | tail -n 1 || true)
+    echo "    Latest FPS:  ${last_fps:-none}"
+fi
+
+if (( err_count > 0 )); then
+    echo "==> FAIL: $err_count critical error(s) found:"
+    grep -E "ACO ERROR|GPUVM|device removed|0x887A0005|sparse residency|unhandled exception|panic!" "$log_file" | head -n 10
+    exit 2
+fi
+echo "==> PASS: 0 critical GPU/shader/crash errors"

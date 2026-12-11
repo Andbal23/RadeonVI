@@ -248,6 +248,7 @@ pub(crate) struct Frame<'a> {
     pub vectors_scale: [f32; 2],
     pub planes: [f32; 2],
     pub fov: f32,
+    pub meters: f32,
     pub frame_ms: f32,
     pub reset: bool,
     /// The camera in the world: its position and its unit axes.
@@ -341,8 +342,7 @@ impl Context {
             near: f.planes[0],
             far: f.planes[1],
             fov: f.fov,
-            // As AMD's sample: the runtime's own unit.
-            meters: 0.0,
+            meters: if f.meters > 0.0 && f.meters.is_finite() { f.meters } else { 1.0 },
             depth: ffx::resource(f.depth, ffx::STATE_COMPUTE_READ),
             vectors: ffx::resource(f.vectors, ffx::STATE_COMPUTE_READ),
             position: f.position,
