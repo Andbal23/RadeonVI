@@ -34,7 +34,10 @@ avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB 
 
 ## Next steps, in order
 
-1. **Unit tests** (Wine runner): `larp-shader` (`fast_f16`, `half_sum`), `larp-gpu` (`barriers`, `capture`, `cardmem`, `heapfeed`, `rt`), `larp` (`intro`). Fix any failure first.
+1. **Unit tests** (Wine runner, `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=<GE-Proton>/files/bin/wine`):
+   - `larp-shader` `fast_f16` + `half_sum`: **PASS (2/2)**.
+   - `larp-gpu` (`barriers`, `capture`, `cardmem`, `heapfeed`, `rt`): the test exe **exits 53 with no output for every filter**, so it does not start at all under Wine (missing DLL or prefix, not a test failure). Find out why (`WINEDEBUG=+loaddll`, run inside the game's Wine prefix the way `mip_bias` tests ran before), then run them.
+   - `larp` `intro::tests`: not run yet.
 2. **Smoke test in game** (`scripts/run-linux.sh`, 2-3 min in world). Check the log with `scripts/verify-log.sh`: no `0x887A0005`, no device lost, `HDR10` swap chain active, `heapfeed` reports direct ReBAR flushes, drawn pipelines kept.
    If it crashes or renders wrong, bisect with the toggles in the table (fastest first: `LARP_FED_REBAR=0`, `LARP_INLINE_COPIES=0`, `LARP_SHADER_OPT=15615`, then revert the RayQuery shader commit hunk).
 3. **4K screenshot parity** vs baseline captures (RT shadows/GI, water foam, DoF, foliage, character faces).
