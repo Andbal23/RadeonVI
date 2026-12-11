@@ -2739,7 +2739,7 @@ pub fn population(blake3_hex: &str, base: usize) {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_budget_for_ui, budget_now};
 
     #[test]
     fn only_listed_sizes_are_budgeted_before_the_title_runs() {
