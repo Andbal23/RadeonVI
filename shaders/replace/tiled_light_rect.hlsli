@@ -26,6 +26,8 @@
 // - ISG1: SV_VertexID (no VB inputs)
 // - OSG1: SV_Position (reg 0, xyzw, noperspective)
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[3];
@@ -33,8 +35,6 @@ cbuffer UserData : register(b0, space0)
 
 ByteAddressBuffer t_tables : register(t252, space1);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
 uint table_word(uint table_base, uint byte_off)

@@ -20,6 +20,8 @@
 // - Vectorizes 5 scalar material texture-slot loads into Load4 + Load2 and merges duplicate buffer loads.
 // - Replaces manual sin/cos range reductions with native sincos() and scalar sRGB branches with vector math.
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[4];
@@ -31,9 +33,6 @@ ByteAddressBuffer t_shifts : register(t253, space1);
 SamplerComparisonState s0 : register(s0, space0);
 SamplerState           s1 : register(s1, space0);
 
-static const uint VIEW_TITLE_LIMIT = 606782u;
-static const uint HEAP_VIEW_SLOT   = 606783u;
-static const uint NULL_VIEW_SLOT   = 999999u;
 static const uint SHIFT_MAX_SLOT   = 2097151u;
 static const uint RAW_MAX_OFFSET   = 2147483584u;
 

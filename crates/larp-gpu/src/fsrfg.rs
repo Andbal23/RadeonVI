@@ -41,6 +41,7 @@ use crate::ffx::{self, Header, OK, Resource};
 const MOTION_VECTORS_AT_OUTPUT: u32 = 1 << 1;
 const MOTION_VECTORS_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
+const DEPTH_INFINITE: u32 = 1 << 4;
 const HIGH_DYNAMIC_RANGE: u32 = 1 << 5;
 
 /// `FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY`.
@@ -154,10 +155,17 @@ const _: () = {
 
 /// The context's creation flags for these inputs and pictures; a context
 /// is made again when they change.
-pub(crate) fn flags(depth_inverted: bool, vectors_jittered: bool, vectors_at_output: bool, picture: DXGI_FORMAT) -> u32 {
+pub(crate) fn flags(
+    depth_inverted: bool,
+    depth_infinite: bool,
+    vectors_jittered: bool,
+    vectors_at_output: bool,
+    picture: DXGI_FORMAT,
+) -> u32 {
     let mut flags = 0;
     for (on, flag) in [
         (depth_inverted, DEPTH_INVERTED),
+        (depth_infinite, DEPTH_INFINITE),
         (vectors_jittered, MOTION_VECTORS_JITTERED),
         (vectors_at_output, MOTION_VECTORS_AT_OUTPUT),
         (hdr(picture), HIGH_DYNAMIC_RANGE),
@@ -255,6 +263,19 @@ impl Context {
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2], flags: u32) -> Result<Context, String> {
         let api = ffx::api().ok_or("no FidelityFX runtime")?;
         let mut backend = ffx::backend().ok_or("no host device")?;
+        let requested = ffx::requested_version_id(
+            ffx::CREATE_FRAMEGENERATION,
+            "LARP_FSR_FG_VERSION",
+            Some("LARP_FSR_VERSION"),
+        );
+        let mut override_desc = ffx::OverrideVersion {
+            header: Header::new(ffx::OVERRIDE_VERSION),
+            id: requested.as_ref().map_or(0, |r| r.0),
+        };
+        if let Some((_, ref name)) = requested {
+            backend.header.next = &mut override_desc.header;
+            tracing::info!(requested = name.as_str(), "FSR frame generation: requesting version");
+        }
         let mut version =
             CreateVersion { header: Header { kind: ffx::CREATE_FRAMEGENERATION_VERSION, next: &mut backend.header }, version: HEADERS_VERSION };
         let mut desc = CreateDesc {

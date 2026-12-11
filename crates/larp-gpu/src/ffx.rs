@@ -42,6 +42,7 @@ pub const DISPATCH_FRAMEGENERATION_PREPARE_CAMERAINFO: u64 = 0x0002_000A;
 pub const QUERY_FRAMEGENERATION_GPU_MEMORY_USAGE: u64 = 0x0002_0007;
 pub const DISPATCH_FRAMEGENERATION_PREPARE_V2: u64 = 0x0002_000C;
 pub const CREATE_FRAMEGENERATION_VERSION: u64 = 0x0002_000E;
+pub const OVERRIDE_VERSION: u64 = 5;
 
 /// `FfxApiResourceState`: the state a resource named in a description is
 /// in, and is left in, around the call that records with it.
@@ -219,6 +220,14 @@ pub struct ProviderVersion {
     pub name: *const u8,
 }
 
+/// `ffxOverrideVersion`: chained to an effect's creation to select a specific provider ID.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub id: u64,
+}
+
 pub type Context = *mut c_void;
 type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
@@ -301,6 +310,31 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
             (id, text)
         })
         .collect()
+}
+
+/// Returns `(id, name)` of the first provider matching `env_var` (or `fallback_var`),
+/// e.g. `LARP_FSR_VERSION=3.1` matching `"3.1.6"` or `"3.1.7"`.
+pub fn requested_version_id(create_desc_type: u64, env_var: &str, fallback_var: Option<&str>) -> Option<(u64, String)> {
+    let want = std::env::var(env_var)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fallback_var.and_then(|fb| {
+                std::env::var(fb)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
+        })?;
+    if want.eq_ignore_ascii_case("latest") || want.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    let available = versions(create_desc_type);
+    available
+        .iter()
+        .find(|(_, name)| name == &want || name.starts_with(&want))
+        .cloned()
 }
 
 /// The version a made context runs, as the runtime names it.

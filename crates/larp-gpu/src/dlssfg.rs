@@ -486,6 +486,7 @@ pub(crate) struct Dispatched {
     pub planes: [f32; 2],
     pub fov: f32,
     pub depth_inverted: bool,
+    pub depth_infinite: bool,
     pub vectors_jittered: bool,
     pub vectors_at_output: bool,
 }
@@ -510,6 +511,7 @@ struct Inputs {
     planes: [f32; 2],
     fov: f32,
     depth_inverted: bool,
+    depth_infinite: bool,
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
@@ -682,6 +684,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         planes: d.planes,
         fov: d.fov,
         depth_inverted: d.depth_inverted,
+        depth_infinite: d.depth_infinite,
         vectors_jittered: d.vectors_jittered,
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
@@ -1430,7 +1433,13 @@ pub(crate) fn present(
     let wanted = Made {
         picture,
         render: inputs.render,
-        flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
+        flags: crate::fsrfg::flags(
+            inputs.depth_inverted,
+            inputs.depth_infinite,
+            inputs.vectors_jittered,
+            inputs.vectors_at_output,
+            format,
+        ),
     };
     if p.refused == Some(wanted) {
         return aside(p, failed);

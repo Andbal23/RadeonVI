@@ -99,10 +99,14 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[&str]) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
-    let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+    let mut cmd = Command::new(dxc);
+    cmd.args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"]);
+    for def in defines {
+        cmd.args(["-D", def]);
+    }
+    let run = cmd
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -114,25 +118,17 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), Stri
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-fn replacements() {
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
-    let shaders = repo.join("shaders");
-    let sources = shaders.join("replace");
-    let out = repo.join("target").join("shader-replace");
-    println!("cargo:rerun-if-changed={}", shaders.display());
-    println!("cargo:rerun-if-changed={}", out.display());
-    println!("cargo:rerun-if-env-changed=DXC");
-    let Ok(entries) = std::fs::read_dir(&sources) else {
-        return;
-    };
-    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-    files.sort();
-    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut include = None;
-    newest_include(&shaders, &mut include);
-    let mut compiler: Option<PathBuf> = None;
-    let mut failed: Vec<String> = Vec::new();
-    for path in &files {
+fn compile_variant(
+    files: &[PathBuf],
+    out: &Path,
+    include: Option<SystemTime>,
+    dxc_path: &Path,
+    defines: &[&str],
+) -> Vec<String> {
+    std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let mut tasks = Vec::new();
+    let mut failed = Vec::new();
+    for path in files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
         else {
@@ -159,9 +155,54 @@ fn replacements() {
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
-            failed.push(e);
-        }
+        tasks.push((path.clone(), to, profile));
     }
+    if tasks.is_empty() {
+        return failed;
+    }
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(12));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let errs = std::sync::Mutex::new(failed);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some((from, to, profile)) = tasks.get(i) else { break };
+                    if let Err(e) = compile(dxc_path, from, to, profile, defines) {
+                        errs.lock().unwrap_or_else(|p| p.into_inner()).push(e);
+                    }
+                }
+            });
+        }
+    });
+    errs.into_inner().unwrap_or_else(|p| p.into_inner())
+}
+
+fn replacements() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
+    let shaders = repo.join("shaders");
+    let sources = shaders.join("replace");
+    let out = repo.join("target").join("shader-replace");
+    println!("cargo:rerun-if-changed={}", shaders.display());
+    println!("cargo:rerun-if-changed={}", out.display());
+    println!("cargo:rerun-if-env-changed=DXC");
+    let Ok(entries) = std::fs::read_dir(&sources) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    files.sort();
+    let mut include = None;
+    newest_include(&shaders, &mut include);
+    let dxc_path = dxc();
+    let mut failed = compile_variant(&files, &out, include, &dxc_path, &["LARP_VIEW_HEAP_SIZE=1000000u"]);
+    let out_2m = out.join("heap-2097152");
+    failed.extend(compile_variant(
+        &files,
+        &out_2m,
+        include,
+        &dxc_path,
+        &["LARP_VIEW_HEAP_SIZE=2097152u", "LARP_RDNA_WAVE64=1"],
+    ));
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

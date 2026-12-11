@@ -19,6 +19,8 @@
 // - Checks uniform jitterScale == 0 before computing maxCoc / loading jitterUVScale / blue-noise.
 // - Vectorizes dofParams (Load3) and cb1 pairs (Load4 at +168 and +220), and cancels 1/6 in B-spline offsets.
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[3];
@@ -31,8 +33,6 @@ SamplerState s0 : register(s0, space0); // linear clamp
 SamplerState s1 : register(s1, space0); // point clamp
 SamplerState s2 : register(s2, space0); // trilinear clamp
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 

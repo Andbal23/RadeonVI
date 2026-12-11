@@ -304,6 +304,9 @@ pub(crate) struct Module {
     /// Allows contracting single-use same-block non-strict `fmul + fadd` into
     /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
     allow_fmad_contract: bool,
+    /// Specific binary float instructions marked `fast` (e.g. `x * 2*pi` for
+    /// RADV `nir_normalize_sin_cos`) without enabling global `fast_fp`.
+    fast_insts: HashSet<u32>,
     /// Pixel blocks where the lowerer proved the quad executes together.
     whole_quad: HashSet<usize>,
 }
@@ -484,6 +487,14 @@ impl Module {
     /// strictly IEEE-exact (no LLVM `fast` flags and no `FMad` contraction).
     pub fn set_strict_outputs(&mut self, ids: Vec<u32>) {
         self.strict_outputs = ids;
+    }
+
+    /// Marks a single binary float instruction as `fast` (`0x1f`) in DXIL
+    /// bitcode without turning on global `fast_fp`.
+    pub(crate) fn mark_fast(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.fast_insts.insert(i);
+        }
     }
 
     /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
@@ -1398,9 +1409,8 @@ impl Module {
                         // `isSpecialFloat` / `ord` / `uno` inputs, and `fsub -0.0, x`
                         // sign-bit negations strictly IEEE-exact.
                         let is_fneg = *op == Bin::Sub && self.f32_value(*a) == Some(0.0);
-                        if self.fast_fp
-                            && !strict_fp[i as usize]
-                            && !is_fneg
+                        if ((self.fast_fp && !strict_fp[i as usize] && !is_fneg)
+                            || self.fast_insts.contains(&i))
                             && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
                             && matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::SDiv)
                         {

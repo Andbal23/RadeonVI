@@ -2793,6 +2793,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HOST_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Tells the translator that the host GPU is NVIDIA (enables opt-in bit-exact NVIDIA
 /// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
@@ -2803,6 +2804,17 @@ pub fn set_host_nvidia(on: bool) {
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Tells the translator that the host GPU is AMD (enables RDNA 2 native float forms
+/// and RADV-safe shader optimizer defaults).
+pub fn set_host_amd(on: bool) {
+    HOST_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host GPU is AMD's ([`set_host_amd`]).
+pub fn host_amd() -> bool {
+    HOST_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -2842,31 +2854,38 @@ pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
     if is_nvidia { raw_bits & 0b111 } else { 0 }
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
-/// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
+/// Bitmask of enabled host float fast-paths:
+/// - bit 0 (1): `FMax`/`FMin` direct (`v_max_f32`/`v_min_f32`)
+/// - bit 1 (2): `legacy_mul` single-operand zero-check with finite normal constant
+/// - bit 2 (4): `med3` clamp (`v_med3_f32`)
+/// - bit 3 (8): `fract` direct `Frc` (`v_fract_f32`, AMD RDNA)
+/// - bit 4 (16): `trig_turns` direct `x * 2*pi` with `fast` for RADV `nir_normalize_sin_cos` (`v_sin_f32`/`v_cos_f32`, AMD RDNA)
+///
+/// Defaults to `0b1_1111` (31) on AMD and `0` on NVIDIA (`LARP_HOST_FLOAT` overrides).
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & 0b1_1111;
     }
-    static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let bits = *ASKED.get_or_init(|| {
-        std::env::var("LARP_HOST_FLOAT")
-            .ok()
-            .and_then(|v| {
-                let s = v.trim();
-                if s == "0" || s.eq_ignore_ascii_case("off") {
-                    Some(0)
-                } else if s == "1" || s.eq_ignore_ascii_case("on") {
-                    Some(0b111)
-                } else {
-                    s.parse::<u32>().ok().map(|b| b & 0b111)
-                }
-            })
-            .unwrap_or(0)
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_HOST_FLOAT").ok().and_then(|v| {
+            let s = v.trim();
+            if s == "0" || s.eq_ignore_ascii_case("off") {
+                Some(0)
+            } else if s == "1" || s.eq_ignore_ascii_case("on") {
+                Some(0b1_1111)
+            } else if let Some(hex) = s.strip_prefix("0x") {
+                u32::from_str_radix(hex, 16).ok().map(|b| b & 0b1_1111)
+            } else {
+                s.parse::<u32>().ok().map(|b| b & 0b1_1111)
+            }
+        })
     });
-    resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
+    if host_amd() {
+        return asked.unwrap_or(0b1_1111);
+    }
+    resolve_host_float_bits(asked.unwrap_or(0), HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 #[cfg(test)]
@@ -6113,6 +6132,9 @@ impl<'a> Lower<'a> {
     /// `r > k ? k : r` into `minNum` (`FMNMX`) and swallowing NaN.
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let r = self.unary(22, a);
+        if host_float_bits() & 8 != 0 && below_one == f32::from_bits(0x3F7F_FFFF) {
+            return r;
+        }
         let c = self.cur;
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
@@ -6131,6 +6153,12 @@ impl<'a> Lower<'a> {
     /// different constant than 2Ï€ (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        if host_float_bits() & 16 != 0 {
+            let k = self.s.m.f32(TWO_PI.to_bits());
+            let angle = self.s.m.bin(c, Bin::Mul, x, k);
+            self.s.m.mark_fast(angle);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
         if self.fast_fp() {

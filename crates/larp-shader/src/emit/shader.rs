@@ -865,7 +865,7 @@ impl Shader {
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);
-        self.m.set_allow_fmad_contract(fast_fp);
+        self.m.set_allow_fmad_contract(fast_fp || super::host_amd());
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);

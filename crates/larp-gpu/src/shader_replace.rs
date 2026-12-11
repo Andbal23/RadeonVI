@@ -207,15 +207,54 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
     files().get(&(ReplacementHash::parse(hash)?, stage))
 }
 
+static BASE_DIR: OnceLock<PathBuf> = OnceLock::new();
+static FOLDER_2M: OnceLock<Option<HashMap<ReplacementKey, File>>> = OnceLock::new();
+
 /// Reads the folder, once. Called at the start of `larp run` and
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER.get_or_init(|| folder().and_then(|dir| read(&dir))).as_ref().map(|_| ()).map_err(Clone::clone)
+    FOLDER
+        .get_or_init(|| {
+            let dir = folder()?;
+            let _ = BASE_DIR.set(dir.clone());
+            read(&dir)
+        })
+        .as_ref()
+        .map(|_| ())
+        .map_err(Clone::clone)
 }
 
-/// The usable files, read by [`open`] at the start.
+/// The usable files, read by [`open`] at the start (auto-selecting
+/// `<folder>/heap-2097152` on 2M-heap GPUs when `LARP_SHADER_REPLACE` is unset).
 fn files() -> &'static HashMap<ReplacementKey, File> {
+    if std::env::var_os("LARP_SHADER_REPLACE").is_none() && larp_shader::emit::view_heap_limit() >= (1 << 20) {
+        if let Some(m) = FOLDER_2M
+            .get_or_init(|| {
+                let dir = BASE_DIR.get()?.join("heap-2097152");
+                if !dir.is_dir() {
+                    return None;
+                }
+                match read(&dir) {
+                    Ok(map) => {
+                        tracing::info!(
+                            folder = %dir.display(),
+                            usable = map.len(),
+                            "shader_replace: using 2M-heap replacements (heap-2097152)"
+                        );
+                        Some(map)
+                    }
+                    Err(e) => {
+                        tracing::warn!(folder = %dir.display(), error = %e, "shader_replace: 2M-heap folder unreadable; using base folder");
+                        None
+                    }
+                }
+            })
+            .as_ref()
+        {
+            return m;
+        }
+    }
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 

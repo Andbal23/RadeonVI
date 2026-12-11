@@ -128,7 +128,14 @@ static RUNNING: Mutex<Option<String>> = Mutex::new(None);
 /// the newest the runtime offers (the one it picks).
 pub fn version() -> Option<String> {
     let running = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    running.or_else(|| if ready() { ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1) } else { None })
+    running.or_else(|| {
+        if !ready() {
+            return None;
+        }
+        ffx::requested_version_id(ffx::CREATE_UPSCALE, "LARP_FSR_VERSION", None)
+            .map(|v| v.1)
+            .or_else(|| ffx::versions(ffx::CREATE_UPSCALE).into_iter().next().map(|v| v.1))
+    })
 }
 
 /// The runtime's context. Destroyed when the last share goes: the title's
@@ -235,6 +242,15 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
+    }
+    let requested = ffx::requested_version_id(ffx::CREATE_UPSCALE, "LARP_FSR_VERSION", None);
+    let mut override_desc = ffx::OverrideVersion {
+        header: Header { kind: ffx::OVERRIDE_VERSION, next: backend.header.next },
+        id: requested.as_ref().map_or(0, |r| r.0),
+    };
+    if let Some((_, ref name)) = requested {
+        backend.header.next = &mut override_desc.header;
+        tracing::info!(requested = name.as_str(), "FSR: requesting upscaler version via LARP_FSR_VERSION");
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
@@ -424,6 +440,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 planes: title.planes,
                 fov: title.fov,
                 depth_inverted: ctx_flags & DEPTH_INVERTED != 0,
+                depth_infinite: ctx_flags & (1 << 4) != 0,
                 vectors_jittered: ctx_flags & MV_JITTERED != 0,
                 vectors_at_output: ctx_flags & DISPLAY_RESOLUTION_MV != 0,
             },

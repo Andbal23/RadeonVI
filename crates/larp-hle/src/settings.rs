@@ -943,9 +943,11 @@ unsafe fn ui_layout(block: *mut u8, first: bool) {
                 f(run.0, run.1);
             }
         }
+        let separate_4k = std::env::var("LARP_SEPARATE_UI_4K")
+            .map_or(true, |v| !matches!(v.trim(), "0" | "off" | "OFF" | "false" | "FALSE"));
         match *run {
             (0, _) | (_, 0) => {}
-            (3840, 2160) => write(block, 0x638, Kind::Bool, 0.0),
+            (3840, 2160) if !separate_4k => write(block, 0x638, Kind::Bool, 0.0),
             _ => {
                 write(block, 0x638, Kind::Bool, 1.0);
                 write(block, 0x63C, Kind::U32, 3840.0);

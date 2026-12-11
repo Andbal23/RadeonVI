@@ -15,6 +15,8 @@
 // - Eliminates 25 serial single-thread global UAV stores (25-thread coalesced parallel write).
 // - Eliminates 30-op 64-bit software division/modulo for tile (x, y) coordinates.
 
+#include "view_heap_layout.hlsli"
+
 cbuffer UserData : register(b0, space0)
 {
     uint4 ud[2];
@@ -23,8 +25,6 @@ cbuffer UserData : register(b0, space0)
 ByteAddressBuffer t_tables : register(t252, space1);
 ByteAddressBuffer t_shifts : register(t253, space1);
 
-static const uint HEAP_VIEW_SLOT = 606783u;
-static const uint NULL_VIEW_SLOT = 999999u;
 static const uint SHIFT_MAX_SLOT = 2097151u;
 static const uint RAW_MAX_OFFSET = 2147483584u;
 
@@ -72,7 +72,11 @@ uint raw_off(uint base_off, uint off)
 groupshared uint g_counts[25];
 groupshared uint g_tid0_valid;
 
+#ifdef LARP_RDNA_WAVE64
+[WaveSize(64)]
+#else
 [WaveSize(32)]
+#endif
 [numthreads(1024, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 {

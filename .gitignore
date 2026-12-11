@@ -33,3 +33,9 @@ node_modules/
 /logs/
 /saves/
 /storage/
+
+# Linux+AMD local tools & env
+/tools/dxc/
+linux.env
+
+/local/

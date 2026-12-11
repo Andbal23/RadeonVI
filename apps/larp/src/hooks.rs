@@ -392,18 +392,21 @@ fn budget_now(output: Option<(u32, u32)>) -> Option<(u32, u32)> {
     output.filter(|&(w, h)| larp_game::settings::title_lists(w, h))
 }
 
+fn separate_ui_4k() -> bool {
+    std::env::var("LARP_SEPARATE_UI_4K").map_or(true, |v| !matches!(v.trim(), "0" | "off" | "OFF" | "false" | "FALSE"))
+}
+
 /// The budget for a `w` x `h` output (`None` before the size is known).
 fn backbuffer_budget_for(w: u32, h: u32) -> Option<u32> {
+    backbuffer_budget_for_ui(w, h, separate_ui_4k())
+}
+
+fn backbuffer_budget_for_ui(w: u32, h: u32, separate_4k: bool) -> Option<u32> {
     if w == 0 || h == 0 {
         return None;
     }
     let surface = |w: u32, h: u32| u64::from(w.div_ceil(128)) * u64::from(h.div_ceil(128)) * 0x10000;
-    // At 4K `ui_layout` turns the UI plane off: the output's set only. Else
-    // it is 3840x2160, or, for a size the title does not list (16:10), up
-    // to larp-ultrawide's UI size (its Series S target); a block larger than
-    // the use is fine there, as its patches skip the leftover check
-    // (title+0x247AF2B).
-    let ui_plane = if (w, h) == (3840, 2160) {
+    let ui_plane = if (w, h) == (3840, 2160) && !separate_4k {
         0
     } else {
         let (ui_w, ui_h) = larp_game::settings::ui_plane(w, h);
@@ -2753,7 +2756,8 @@ mod backbuffer_budget_tests {
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {
         // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
-        assert_eq!(backbuffer_budget_for(3840, 2160), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for_ui(3840, 2160, false), Some(0x0400_0000));
+        assert_eq!(backbuffer_budget_for_ui(3840, 2160, true), Some(0x0800_0000));
         assert_eq!(backbuffer_budget_for(1920, 1080), Some(0x0520_0000));
         assert_eq!(backbuffer_budget_for(2560, 1440), Some(0x05E0_0000));
         assert_eq!(backbuffer_budget_for(1664, 936), Some(0x04E0_0000));

@@ -706,7 +706,7 @@ impl Module {
                     changed |= self.fold_uniform_wave_reads();
                     changed |= self.collapse_invariant_wave_waterfalls();
                 }
-                if passes & (FOLD | WIDE) == (FOLD | WIDE) {
+                if passes & (FOLD | WIDE) == (FOLD | WIDE) && super::super::host_uses_wave32() {
                     changed |= self.rewrite_interval_scan_loops();
                 }
                 if !changed {
@@ -734,8 +734,7 @@ impl Module {
                 self.fold_quad_derivatives();
             }
         }
-        if self.fast_fp
-            && self.allow_fmad_contract
+        if self.allow_fmad_contract
             && passes & (FOLD | DEAD) == (FOLD | DEAD)
         {
             self.contract_non_strict_fmad();
