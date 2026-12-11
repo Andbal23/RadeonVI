@@ -96,9 +96,11 @@ export WINEFSYNC="${WINEFSYNC:-1}"
 export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-0}"
 export SDL_JOYSTICK_DISABLE_UDEV="${SDL_JOYSTICK_DISABLE_UDEV:-1}"
 
+# Do NOT set RADV_DEBUG=nosmemmitigation here: VODKA allocates VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
+# reserved buffers (RT structures, positions pool, streamed geometry), so disabling RADV's null-PRT SMEM
+# mitigation causes unmapped sparse page reads to hang gfx_0.0.0 and trigger a GPU reset.
 if [[ -n "${MESA_ICD:-}" && -f "$MESA_ICD" ]]; then
     export VK_DRIVER_FILES="$MESA_ICD"
-    export RADV_DEBUG="${RADV_DEBUG:-nosmemmitigation}"
 fi
 
 if [[ -z "${LSFG_PROCESS:-}" ]]; then
@@ -147,7 +149,11 @@ export LARP_SEPARATE_UI_4K="${LARP_SEPARATE_UI_4K:-1}"
 export LARP_VSYNC="${LARP_VSYNC:-0}"
 export LARP_NO_TEARING="${LARP_NO_TEARING:-1}"
 export LARP_OPT_FEED_UNLOCKED="${LARP_OPT_FEED_UNLOCKED:-0}"
-export LARP_ASYNC_COMPUTE="${LARP_ASYNC_COMPUTE:-0}"
+export LARP_ASYNC_COMPUTE="${LARP_ASYNC_COMPUTE:-1}"
+export LARP_AMD_GRAPHICS_REPLACE="${LARP_AMD_GRAPHICS_REPLACE:-1}"
+export LARP_MIP_BIAS="${LARP_MIP_BIAS:-auto-soft}"
+export LARP_RT_FAST_TRACE="${LARP_RT_FAST_TRACE:-all}"
+export LARP_WEATHER_FIX="${LARP_WEATHER_FIX:-1}"
 export LARP_NO_LIVE_QUADS="${LARP_NO_LIVE_QUADS:-0}"
 export LARP_DEFER_LISTS="${LARP_DEFER_LISTS:-1}"
 export LARP_FAST_HEAP_TABLES="${LARP_FAST_HEAP_TABLES:-1}"
@@ -158,12 +164,34 @@ export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_PIPELINE_WORKERS="${LARP_PIPELINE_WORKERS:-12}"
 export LARP_PIPELINE_BACKGROUND_THREADS="${LARP_PIPELINE_BACKGROUND_THREADS:-6}"
 
+# Auto-detect dedicated VRAM headroom so VODKA trims caches before spilling into shared RAM
+card_budget_mb="${LARP_CARD_BUDGET_MB:-}"
+if [[ -z "$card_budget_mb" ]]; then
+    for vram_file in /sys/class/drm/card*/device/mem_info_vram_total; do
+        if [[ -r "$vram_file" ]]; then
+            vram_bytes="$(<"$vram_file")"
+            if [[ "$vram_bytes" =~ ^[0-9]+$ ]] && (( vram_bytes > 0 )); then
+                vram_mb=$((vram_bytes / 1048576))
+                if (( vram_mb >= 12288 )); then
+                    card_budget_mb=$((vram_mb - 2560))
+                fi
+                break
+            fi
+        fi
+    done
+fi
+budget_args=()
+if [[ -n "$card_budget_mb" && "$card_budget_mb" != "0" ]]; then
+    budget_args=(--card-budget "$card_budget_mb")
+fi
+
 echo "==> Launching VODKA Linux+AMD ($LARP_RESOLUTION)"
-echo "    Exe:       $vodka_exe"
-echo "    Wine:      $wine_bin"
-echo "    Mesa ICD:  ${VK_DRIVER_FILES:-system} (RADV_DEBUG=${RADV_DEBUG:-default})"
-echo "    vkd3d:     ${VKD3D_DLL_DIR:-proton-builtin} ($VKD3D_CONFIG)"
-echo "    Log:       $log_file"
+echo "    Exe:         $vodka_exe"
+echo "    Wine:        $wine_bin"
+echo "    Mesa ICD:    ${VK_DRIVER_FILES:-system} (RADV_DEBUG=${RADV_DEBUG:-default})"
+echo "    vkd3d:       ${VKD3D_DLL_DIR:-proton-builtin} ($VKD3D_CONFIG)"
+echo "    Card budget: ${card_budget_mb:-auto} MB | Async compute: $LARP_ASYNC_COMPUTE | Mip bias: $LARP_MIP_BIAS | RT fast trace: $LARP_RT_FAST_TRACE"
+echo "    Log:         $log_file"
 
 : > "$log_file"
-exec "$wine_bin" "$vodka_exe" run "$game_win" --execute --console series-x "${extra_args[@]}" >"$log_file" 2>&1
+exec "$wine_bin" "$vodka_exe" run "$game_win" --execute --console series-x "${budget_args[@]}" "${extra_args[@]}" >"$log_file" 2>&1

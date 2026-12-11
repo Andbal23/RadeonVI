@@ -264,10 +264,11 @@ pub(crate) fn identity() -> [u8; 32] {
     static IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
     *IDENTITY.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
-        let Some(Ok(files)) = FOLDER.get() else {
+        let Some(Ok(_)) = FOLDER.get() else {
             hash.update(b"no shader replacements");
             return *hash.finalize().as_bytes();
         };
+        let files = files();
         let mut keys: Vec<&ReplacementKey> = files.keys().collect();
         keys.sort_unstable_by_key(|k| (k.0.0, k.1));
         hash.update(&(keys.len() as u64).to_le_bytes());
@@ -329,22 +330,22 @@ fn folder() -> Result<PathBuf, String> {
     })
 }
 
-/// Replacements that shipped broken and are no longer shipped. A launcher
-/// update only adds and overwrites files, so their `.dxil` can still be in
-/// an installed folder; skipping them by name keeps the translation in use.
-/// Take a name out of this list when a fixed replacement comes back.
-const RETIRED: &[&str] = &[
+/// Replacements that shipped broken on every GPU and are always skipped.
+const RETIRED_ALL: &[&str] = &[
     // Issue #16: vertex explosions on palms, plants and ground cover (v0.4.6–v0.4.8).
     "adc5c689b0552cc2.mesh",
     "89a622617919c92a.mesh",
     "a6a6702e5c2a8ba9.mesh",
     "b7a81f5b96f4ca93.mesh",
-    // Issue #109 / #123 / #31 / #63 / #80: orphaned foliage pixel replacements (paired with the
-    // retired mesh shaders above) plus hand-written graphics-stage replacements whose constant-row
-    // user-data cbuffer reads bypass the #2811 NVIDIA USER_ZERO fix (black objects, red foliage
-    // flicker, and tree model swapping on NVIDIA). Compute replacements remain active.
+    // Orphaned foliage pixel replacements (paired with the retired mesh shaders above).
     "64ea0f3428db6a24.pixel",
     "6539386abadf88c7.pixel",
+];
+
+/// Graphics-stage replacements retired solely due to NVIDIA's #2811 USER_ZERO
+/// cbuffer quirk. On AMD RADV (`LARP_AMD_GRAPHICS_REPLACE`, default on) these
+/// compile and run cleanly with the 2M-heap layout.
+const RETIRED_NVIDIA_ONLY: &[&str] = &[
     "43e24028d4a1faef.pixel",
     "43fc2af1f70920f1.pixel",
     "456f02b52910aabc.pixel",
@@ -358,9 +359,21 @@ const RETIRED: &[&str] = &[
     "5bd95fdec765c0d6.mesh",
 ];
 
+/// Whether NVIDIA-only retired graphics shader replacements are unlocked on AMD
+/// (`LARP_AMD_GRAPHICS_REPLACE`, default on when running on AMD).
+fn amd_graphics_replace_enabled() -> bool {
+    larp_shader::emit::host_amd()
+        && !std::env::var("LARP_AMD_GRAPHICS_REPLACE").is_ok_and(|v| {
+            matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no")
+        })
+}
+
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
-    RETIRED.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+    let matches_any = |list: &[&str]| {
+        list.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
+    };
+    matches_any(RETIRED_ALL) || (!amd_graphics_replace_enabled() && matches_any(RETIRED_NVIDIA_ONLY))
 }
 
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {

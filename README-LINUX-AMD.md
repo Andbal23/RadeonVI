@@ -27,7 +27,8 @@ A Linux + AMD RDNA 2 fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vo
 
 4. **Linux Build & Runner (`scripts/build-linux.sh`, `scripts/run-linux.sh`)**
    - Cross-compiles `vodka.exe` (`x86_64-pc-windows-msvc`, `-C target-cpu=x86-64-v3`) on Linux with `clang-cl`, `lld-link`, and Linux `dxc`.
-   - `scripts/run-linux.sh` configures `AMD_VULKAN_ICD=RADV`, `RADV_PERFTEST=rt`, `RADV_EXPERIMENTAL=transfer_queue`, `radv_disable_dcc_stores=true`, `GLIBC_TUNABLES=glibc.pthread.rseq=0`, `WINEFSYNC=1`, optional custom Mesa ICD (`MESA_ICD`) and custom `vkd3d-proton` (`VKD3D_DLL_DIR`), and `--4k` / `--1440p` presets.
+   - `scripts/run-linux.sh` configures `AMD_VULKAN_ICD=RADV`, `RADV_PERFTEST=rt`, `RADV_EXPERIMENTAL=transfer_queue`, `radv_disable_dcc_stores=true`, `GLIBC_TUNABLES=glibc.pthread.rseq=0`, `WINEFSYNC=1`, `LARP_ASYNC_COMPUTE=1`, `LARP_MIP_BIAS=auto-soft`, `LARP_RT_FAST_TRACE=all`, `LARP_WEATHER_FIX=1`, automatic `--card-budget` VRAM headroom (`vram_mb - 2560`, e.g. `13824 MB` on 16 GB cards to prevent system RAM spill), optional custom Mesa ICD (`MESA_ICD`) and custom `vkd3d-proton` (`VKD3D_DLL_DIR`), and `--4k` / `--1440p` presets.
+   - **Important:** Never set `RADV_DEBUG=nosmemmitigation` with VODKA — unlike `VIctory-xmem`, VODKA creates `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` reserved buffers, so disabling RADV's null-PRT SMEM mitigation can hang `gfx_0.0.0` on unmapped sparse pages.
 
 ## Building & Running on Linux
 
