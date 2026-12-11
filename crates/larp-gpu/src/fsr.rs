@@ -370,21 +370,34 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         // Each resource stated as the title states it, where that holds
         // the runtime's use; else moved for the dispatch (module comment).
         let needs = |i: usize| if i == OUTPUT { ffx::STATE_UNORDERED_ACCESS } else { ffx::STATE_COMPUTE_READ };
-        let moved: Vec<(usize, u32, u32)> = (0..7)
-            .filter(|&i| !named[i].is_null() && crate::resource::host_side(named[i]).is_some())
-            .filter(|&i| title.resources[i].state & needs(i) == 0)
-            .map(|i| (i, legacy_state(title.resources[i].state), legacy_state(needs(i))))
-            .collect();
-        for &(i, from, to) in &moved {
+        let mut moved_buf = [(0usize, 0u32, 0u32); 7];
+        let mut moved_len = 0usize;
+        for i in 0..7 {
+            if !named[i].is_null()
+                && crate::resource::host_side(named[i]).is_some()
+                && title.resources[i].state & needs(i) == 0
+            {
+                moved_buf[moved_len] = (i, legacy_state(title.resources[i].state), legacy_state(needs(i)));
+                moved_len += 1;
+            }
+        }
+        let moved = &moved_buf[..moved_len];
+        for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, from, to);
         }
-        let host: Vec<_> = (0..7)
-            .map(|i| match i {
-                OUTPUT => crate::dlss::output_resource(list, named[i]),
-                _ => crate::dlss::input_resource(list, named[i]),
-            })
-            .collect();
-        let missing: Vec<usize> = REQUIRED.into_iter().chain([OUTPUT]).filter(|&i| host[i].is_none()).collect();
+        let host = std::array::from_fn::<_, 7, _>(|i| match i {
+            OUTPUT => crate::dlss::output_resource(list, named[i]),
+            _ => crate::dlss::input_resource(list, named[i]),
+        });
+        let mut missing_buf = [0usize; 4];
+        let mut missing_len = 0usize;
+        for i in REQUIRED.into_iter().chain([OUTPUT]) {
+            if host[i].is_none() {
+                missing_buf[missing_len] = i;
+                missing_len += 1;
+            }
+        }
+        let missing = &missing_buf[..missing_len];
         let mut result = None;
         if missing.is_empty() {
             let mut d = title;
@@ -400,6 +413,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             let sharpness = crate::sharpen::strength();
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            crate::cardzones::own(list, "layer: FSR upscale");
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             // SAFETY: the runtime's context, an open host list and live
             // host resources.
@@ -415,7 +429,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                 );
             }
         }
-        for &(i, from, to) in &moved {
+        for &(i, from, to) in moved {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
         let Some(result) = result else { return };

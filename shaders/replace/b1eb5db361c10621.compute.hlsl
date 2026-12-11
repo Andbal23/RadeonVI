@@ -1564,7 +1564,11 @@ void comp_main()
     }
 }
 
+#ifdef LARP_RDNA_WAVE64
+[WaveSize(64)]
+#else
 [WaveSize(32)]
+#endif
 [numthreads(64, 1, 1)]
 void main(SPIRV_Cross_Input stage_input)
 {

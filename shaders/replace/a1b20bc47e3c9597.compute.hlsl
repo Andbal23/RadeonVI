@@ -204,6 +204,7 @@ bool candidate_commits(float _3595, uint _3656, uint _3759, uint _3838, float3 r
 
 void comp_main()
 {
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
     uint4 _73 = asuint(_52_m0[1u]);
     uint _75 = gl_WorkGroupID.x + _73.w;
     uint _78 = WaveReadLaneFirst(gl_LocalInvocationIndex);
@@ -631,7 +632,6 @@ void comp_main()
                     if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                     {
                         uint rq_count = 0u;
-                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                         rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                         while (rq.Proceed())
@@ -791,7 +791,6 @@ void comp_main()
                             if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                             {
                                 uint rq_count = 0u;
-                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                 rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                 while (rq.Proceed())
@@ -1216,7 +1215,6 @@ void comp_main()
                                     if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
                                         uint rq_count = 0u;
-                                        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                         RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                         rq.TraceRayInline(sceneP, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                         while (rq.Proceed())
@@ -1373,7 +1371,6 @@ void comp_main()
                                             if ((rq_tmin < rq_tmax) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 uint rq_count = 0u;
-                                                RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
                                                 RayDesc rq_ray = { rq_origin, rq_tmin, rq_direction, rq_tmax };
                                                 rq.TraceRayInline(sceneQ, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, 0xA0u, rq_ray);
                                                 while (rq.Proceed())

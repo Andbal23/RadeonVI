@@ -135,7 +135,12 @@ impl Pending {
         // start after the first, the listed ones with a blob on disk are passed
         // over undescribed (no shader translation, no root signature). A draw
         // asking for it since makes it now; one asking later finds it released.
-        let warming = !self.computes() && self.asked.load(Ordering::Relaxed) == u64::MAX;
+        // With `LARP_KEEP_DRAWN_PIPELINES=1`, graphics pipelines drawn in
+        // earlier runs (`drawn-pipelines.txt`) are loaded from their blobs and
+        // kept resident during startup so first-draw in-world stalls (especially
+        // synchronous `graphics_no_depth` waits) are eliminated.
+        let keep_drawn = self.keep_warm();
+        let warming = !self.computes() && !keep_drawn && self.asked.load(Ordering::Relaxed) == u64::MAX;
         let expected = if warming { super::manifest::expected(&self.key) } else { None };
         let decision = super::manifest::warm_decision(
             super::manifest::mode(),
@@ -186,7 +191,7 @@ impl Pending {
             return;
         };
         let compute = made.is_some() && self.computes();
-        let keep = made.is_none() || compute || {
+        let keep = made.is_none() || compute || keep_drawn || {
             let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
             let asked = self.asked.load(Ordering::Relaxed) != u64::MAX;
             if !asked {
@@ -223,6 +228,14 @@ impl Pending {
     /// Whether it is a compute pipeline.
     fn computes(&self) -> bool {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
+    }
+
+    /// Whether this graphics pipeline was drawn in an earlier run and should
+    /// be pre-created and kept resident at startup (`LARP_KEEP_DRAWN_PIPELINES=1`).
+    fn keep_warm(&self) -> bool {
+        !self.computes()
+            && keep_drawn_pipelines()
+            && DRAWN_KEYS.get().is_some_and(|keys| keys.contains(&self.key))
     }
 
     /// Releases a passed-over warming pipeline if no draw asked for it
@@ -441,17 +454,40 @@ pub(crate) fn peek(p: &Arc<Pending>) -> Option<&HostPipeline> {
     p.made.get().and_then(Option::as_ref)
 }
 
+/// Whether previously drawn graphics pipelines (`drawn-pipelines.txt`) are
+/// pre-created from their blobs and kept resident at startup
+/// (`LARP_KEEP_DRAWN_PIPELINES=1`).
+fn keep_drawn_pipelines() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("LARP_KEEP_DRAWN_PIPELINES")
+            .is_some_and(|v| !matches!(v.to_str().map(str::trim), None | Some("" | "0" | "false" | "off" | "no")));
+        if on {
+            tracing::info!(
+                "pipelines: previously drawn graphics pipelines kept resident at startup (LARP_KEEP_DRAWN_PIPELINES=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Keys of graphics pipelines drawn in earlier runs, loaded once at startup.
+static DRAWN_KEYS: OnceLock<HashSet<String>> = OnceLock::new();
+
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if let Some(made) = p.made.get() {
         if p.asked.load(Ordering::Relaxed) == u64::MAX {
             let frame = crate::frame::current();
-            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                && let Some(base) = &p.base
-            {
-                // The next start makes the variant with its pipeline ([`listed`]).
-                super::created::note_quad(&base.key);
+            if p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                if !p.computes() {
+                    super::created::note_drawn(&p.key);
+                }
+                if let Some(base) = &p.base {
+                    // The next start makes the variant with its pipeline ([`listed`]).
+                    super::created::note_quad(&base.key);
+                }
             }
         }
         return made.as_ref();
@@ -459,10 +495,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     let frame = crate::frame::current();
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-        && let Some(base) = &p.base
     {
-        // The next start makes the variant with its pipeline ([`listed`]).
-        super::created::note_quad(&base.key);
+        if !p.computes() {
+            super::created::note_drawn(&p.key);
+        }
+        if let Some(base) = &p.base {
+            // The next start makes the variant with its pipeline ([`listed`]).
+            super::created::note_quad(&base.key);
+        }
     }
     start(p, REQUESTED);
     if p.shaders.iter().any(|shader| shader.cull) {
@@ -1059,6 +1099,7 @@ fn listed() {
         let list = super::created::list();
         let containers = super::created::containers();
         let with_variant = super::created::quads();
+        let drawn_count = DRAWN_KEYS.get_or_init(super::created::drawn).len();
         let target_sets: HashSet<String> = list
             .iter()
             .filter(|listed| with_variant.contains(&listed.key()))
@@ -1090,6 +1131,7 @@ fn listed() {
             queued,
             quad_mask_variants = variants,
             their_target_sets = target_sets.len(),
+            drawn_kept = if keep_drawn_pipelines() { drawn_count } else { 0 },
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
             "pipelines: those of the title's creations in earlier runs are queued"
@@ -1481,7 +1523,7 @@ fn in_world_requested_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        (logical / 3).clamp(2, 3).max(in_world_worker_cap())
+        (logical / 3).clamp(2, 6).max(in_world_worker_cap())
     })
 }
 

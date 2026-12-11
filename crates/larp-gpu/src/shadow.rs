@@ -318,9 +318,37 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// buffers"; counted on the memory line if one does: it works, slowly),
 /// and diagnostics.
 ///
-/// A window is mapped while the bytes are under this number and the card
-/// has room by the layer's budget, as for title buffers (`card_for`).
+/// A window is mapped while the bytes are under [`window_mapped_most`] and the
+/// card has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+/// Cap on <=16 GiB cards so loose shadow windows leave headroom for 4K render
+/// targets, streamed textures, and HW-RT structures without GTT spill.
+const WINDOW_MAPPED_MOST_16G: u64 = 2048 << 20;
+
+/// Maximum bytes of loose shadow windows mapped in VRAM (`GPU_UPLOAD`):
+/// `LARP_WINDOW_MAPPED_MB` overrides (in MiB, capped at 16384); otherwise
+/// 2048 MiB on <=16 GiB cards and 4096 MiB on larger cards.
+fn window_mapped_most() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        if let Some(mb) = std::env::var("LARP_WINDOW_MAPPED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+        {
+            let bytes = mb.min(16384) << 20;
+            tracing::info!(mb = bytes >> 20, "shadow windows: mapped VRAM cap overridden (LARP_WINDOW_MAPPED_MB)");
+            return bytes;
+        }
+        let adapter_bytes = host().map_or(0, |h| h.adapter_memory());
+        let bytes = if adapter_bytes > 0 && adapter_bytes <= (16u64 << 30) {
+            WINDOW_MAPPED_MOST_16G
+        } else {
+            WINDOW_MAPPED_MOST
+        };
+        tracing::info!(mb = bytes >> 20, adapter_mb = adapter_bytes >> 20, "shadow windows: mapped VRAM cap");
+        bytes
+    })
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -380,11 +408,11 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 }
 
 /// A buffer of `size` bytes in the card's memory that the CPU maps, for a
-/// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
+/// window, if it is to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > window_mapped_most() {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -2324,18 +2352,31 @@ impl Shadow {
     /// ([`Shadow::refresh`], [`Shadow::gpu_writes`], [`Shadow::update`]);
     /// its bytes go up from title memory through the feed. Not counted with
     /// the copies of memory the GPU owns.
-    fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+    fn fed_copy(start: u64, len: u64) -> Option<(Shadow, *mut u8)> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+        let host = host()?;
+        let (buffer, heap, mapped) = if crate::heapfeed::rebar_on() {
+            if let Some(rebar) = host.card_mapped_uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size) {
+                rebar
+            } else {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+                (buffer, heap, std::ptr::null_mut())
+            }
+        } else {
+            let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size)?;
+            (buffer, heap, std::ptr::null_mut())
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        // Keep `shadow.data` null and `shadow.mapped` false so `Shadow` drop/merge
+        // paths never touch `MAPPED[0]`; `heapfeed` owns `mapped` for the run.
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
-        Some(shadow)
+        Some((shadow, mapped))
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -5149,9 +5190,9 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
         crate::heapfeed::beside(start, len);
         return None;
     }
-    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
-    if let Some(fed) = &fed
-        && crate::heapfeed::fill(fed)
+    let fed = Shadow::fed_copy(from, to - from).map(|(s, mapped)| (Arc::new(s), mapped));
+    if let Some((fed, mapped)) = &fed
+        && crate::heapfeed::fill_mapped(fed, *mapped)
     {
         return Some(fed.clone());
     }
@@ -5405,7 +5446,7 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        if MAPPED[0].load(Ordering::Relaxed) + bytes > window_mapped_most() {
             return false;
         }
         window_mirror(start, len, true)

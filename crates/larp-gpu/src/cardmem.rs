@@ -271,12 +271,18 @@ fn placement_room_since(f: Figures, placed: u64, upscaler: bool) -> u64 {
 /// a frame held, and the runtimes' own share is not reported.
 const UPSCALER_ROOM: u64 = 512 << 20;
 
-/// The use the copies placed on the card may bring the card's to: four
-/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
-/// [`SHARE_UNDER`] with Ray Reconstruction or frame generation on. A copy
-/// past it is placed in the PC's memory, which costs reads over the bus;
-/// past the budget the system pages and the device is removed.
+/// The use the copies placed on the card may bring the card's to:
+/// - four fifths (80%) of the budget on >16 GiB cards (and <10 GiB without upscaler/FG,
+///   less [`UPSCALER_ROOM`] with upscaler/FG on);
+/// - seven tenths (70%) of the budget on 10–16 GiB cards (`[SHARE_UNDER, PLACE_CAP_70_UP_TO]`),
+///   leaving ~30% headroom for 4K render targets, streamed textures, and HW-RT structures so
+///   shadow copies cannot push 16 GiB cards into GTT spill.
+const PLACE_CAP_70_UP_TO: u64 = 16 << 30;
+
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+    if budget >= SHARE_UNDER && budget <= PLACE_CAP_70_UP_TO {
+        return budget / 10 * 7;
+    }
     let cap = budget / 10 * 8;
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
@@ -431,8 +437,12 @@ mod tests {
 
     #[test]
     fn cards_with_room_place_as_before_with_the_upscaler_on() {
-        for budget in [SHARE_UNDER, 15 * GIB, 16 * GIB, 22 * GIB, 24 * GIB] {
-            assert_eq!(placement_cap(budget, true), budget / 10 * 8, "budget {} MB", budget >> 20);
+        for budget in [SHARE_UNDER, 13 * GIB, 15 * GIB, 16 * GIB] {
+            assert_eq!(placement_cap(budget, true), budget / 10 * 7, "10-16 GiB budget {} MB", budget >> 20);
+            assert_eq!(placement_cap(budget, false), budget / 10 * 7);
+        }
+        for budget in [22 * GIB, 24 * GIB] {
+            assert_eq!(placement_cap(budget, true), budget / 10 * 8, ">16 GiB budget {} MB", budget >> 20);
             assert_eq!(placement_cap(budget, false), budget / 10 * 8);
         }
     }

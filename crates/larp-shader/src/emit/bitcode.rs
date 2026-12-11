@@ -297,6 +297,9 @@ pub(crate) struct Module {
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     fast_fp: bool,
+    /// Allows `legacyF16ToF32(legacyF32ToF16(x))` round-trip folding without
+    /// enabling global `fast` float flags.
+    fast_f16: bool,
     /// Output signature IDs whose arithmetic must stay strictly IEEE-exact
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
@@ -481,6 +484,12 @@ impl Module {
     /// instructions and fast-math algebraic folding in [`Module::optimise`].
     pub fn set_fast_fp(&mut self, on: bool) {
         self.fast_fp = on;
+    }
+
+    /// Enables `legacyF16ToF32(legacyF32ToF16(x))` round-trip folding in
+    /// [`Module::optimise`] without turning on global `fast_fp`.
+    pub fn set_fast_f16(&mut self, on: bool) {
+        self.fast_f16 = on;
     }
 
     /// Marks output signature IDs whose backward dataflow cone must stay

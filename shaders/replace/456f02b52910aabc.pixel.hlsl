@@ -41,9 +41,8 @@ uint table_word(uint table_base, uint byte_off)
     return t_tables.Load(((table_base + byte_off) >> 5u) << 2u);
 }
 
-ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
+ByteAddressBuffer open_cbv_word(uint w, out uint base_off)
 {
-    uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
     base_off = hi ? (w << 4u) : 0u;
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
@@ -51,14 +50,18 @@ ByteAddressBuffer open_cbv(uint table_base, uint byte_off, out uint base_off)
     return buf;
 }
 
-ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
+ByteAddressBuffer open_raw_word(uint w, out uint base_off)
 {
-    uint w = table_word(table_base, byte_off);
     bool hi = (w >> 31u) != 0u;
     base_off = hi ? (w << 4u) : t_shifts.Load(min(w, SHIFT_MAX_SLOT) << 2u);
     uint slot = min(hi ? HEAP_VIEW_SLOT : w, NULL_VIEW_SLOT);
     ByteAddressBuffer buf = ResourceDescriptorHeap[slot];
     return buf;
+}
+
+ByteAddressBuffer open_raw(uint table_base, uint byte_off, out uint base_off)
+{
+    return open_raw_word(table_word(table_base, byte_off), base_off);
 }
 
 uint raw_off(uint base_off, uint off)
@@ -93,9 +96,14 @@ float4 main(PSInput input) : SV_Target0
         return float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
 
+    // Coalesce all tabB descriptor slots (bytes 0..224 -> dwords 0..7) into two Load4 SMEM reads.
+    const uint tBBase = (tabB >> 5u) << 2u;
+    uint4 tabB_lo = t_tables.Load4(tBBase);       // +0 dofBuf, +32 unused, +64 bokehTex, +96 cocTex
+    uint4 tabB_hi = t_tables.Load4(tBBase + 16u); // +128 unused, +160 depthTex, +192 cb1, +224 cb2
+
     // Open DoF constant buffer (table B + 0xc0).
     uint cb1Base;
-    ByteAddressBuffer cb1 = open_cbv(tabB, 192u, cb1Base);
+    ByteAddressBuffer cb1 = open_cbv_word(tabB_hi.z, cb1Base);
 
     float alpha;
     float3 dofParams = float3(0.0f, 0.0f, 0.0f);
@@ -111,7 +119,7 @@ float4 main(PSInput input) : SV_Target0
     {
         // Far-field (cocBias > 0.5): load camera/lens params from table B + 0x00 (+4, +8, +12).
         uint dofBase;
-        ByteAddressBuffer dofBuf = open_raw(tabB, 0u, dofBase);
+        ByteAddressBuffer dofBuf = open_raw_word(tabB_lo.x, dofBase);
         dofParams = asfloat(dofBuf.Load3(raw_off(dofBase, 4u)));
         haveDofParams = true;
         const float focalLen  = dofParams.x;
@@ -126,7 +134,7 @@ float4 main(PSInput input) : SV_Target0
             return float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
 
-        Texture2D<float4> depthTex = ResourceDescriptorHeap[min(table_word(tabB, 160u), NULL_VIEW_SLOT)];
+        Texture2D<float4> depthTex = ResourceDescriptorHeap[min(tabB_hi.y, NULL_VIEW_SLOT)];
         float rawDepth = depthTex.SampleLevel(s1, uv, 0.0f).x;
 
         float2 depthProj = asfloat(cb1.Load2(min(cb1Base + 8u, RAW_MAX_OFFSET)));
@@ -209,7 +217,7 @@ float4 main(PSInput input) : SV_Target0
 
     // Open CBV2 (table B + 0xe0): bokeh dimensions (and jitter params when active).
     uint cb2Base;
-    ByteAddressBuffer cb2 = open_cbv(tabB, 224u, cb2Base);
+    ByteAddressBuffer cb2 = open_cbv_word(tabB_hi.w, cb2Base);
     float4 bokehSizeInfo = asfloat(cb2.Load4(min(cb2Base, RAW_MAX_OFFSET))); // .xy = invSize, .zw = size
 
     // Win 1D: Check uniform jitterScale == 0 before computing maxCoc or touching dofBuf/blue-noise.
@@ -221,7 +229,7 @@ float4 main(PSInput input) : SV_Target0
         if (!haveDofParams)
         {
             uint dofBase;
-            ByteAddressBuffer dofBuf = open_raw(tabB, 0u, dofBase);
+            ByteAddressBuffer dofBuf = open_raw_word(tabB_lo.x, dofBase);
             dofParams = asfloat(dofBuf.Load3(raw_off(dofBase, 4u)));
         }
         const float focalLen  = dofParams.x;
@@ -295,7 +303,7 @@ float4 main(PSInput input) : SV_Target0
     float2 uv0 = invBokehSize * mad(p1, rcp(sum0), tc - 0.5f);
     float2 uv1 = invBokehSize * mad(f3, rcp(sum1), tc + 1.5f);
 
-    Texture2D<float4> bokehTex = ResourceDescriptorHeap[min(table_word(tabB, 64u), NULL_VIEW_SLOT)];
+    Texture2D<float4> bokehTex = ResourceDescriptorHeap[min(tabB_lo.z, NULL_VIEW_SLOT)];
     float3 c00 = bokehTex.SampleLevel(s2, float2(uv0.x, uv0.y), 0.0f).rgb;
     float3 c01 = bokehTex.SampleLevel(s2, float2(uv0.x, uv1.y), 0.0f).rgb;
     float3 c10 = bokehTex.SampleLevel(s2, float2(uv1.x, uv0.y), 0.0f).rgb;

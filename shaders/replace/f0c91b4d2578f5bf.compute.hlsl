@@ -225,7 +225,11 @@ bool eval_rt_stochastic(
     return max(t2, t1) > ign;
 }
 
+#ifdef LARP_RDNA_WAVE64
+[WaveSize(64)]
+#else
 [WaveSize(32)]
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex)
 {

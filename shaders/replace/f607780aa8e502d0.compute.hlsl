@@ -69,9 +69,7 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _42[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _619;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _715;
+static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _shared_rq;
 
 void comp_main()
 {
@@ -210,19 +208,18 @@ void comp_main()
         float _581 = 0.0f - asfloat(heap_ByteAddressBuffer(_512).Load<uint>((min(((_522 < _521) ? 272u : _522), 2147483584u) >> 2u) * 4 + 0));
         float _582 = 0.0f - asfloat(heap_ByteAddressBuffer(_512).Load<uint>((min(((_538 < _521) ? 280u : _538), 2147483584u) >> 2u) * 4 + 0));
         uint _583 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
-        _42[_583] = 4294967295u;
         bool _626;
         if (((((((0.0f <= _570) && (!(isnan(_433) || isnan(_433)))) && (!(isnan(_432) || isnan(_432)))) && (!(isnan(_434) || isnan(_434)))) && (!(isnan(_581) || isnan(_581)))) && (!(isnan(_580) || isnan(_580)))) && (!(isnan(_582) || isnan(_582))))
         {
             RayDesc _2ident = {float3(_433, _432, _434), 0.0f, float3(_581, _580, _582), _570};
             // Site 1 (console entry 0x438): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x40.
-            _619.TraceRayInline(_31, 5u, 64u, _2ident);
+            _shared_rq.TraceRayInline(_31, 5u, 64u, _2ident);
             bool _623;
             do
             {
-                _623 = _619.Proceed();
+                _623 = _shared_rq.Proceed();
             } while (_623);
-            uint _624 = _619.CommittedStatus();
+            uint _624 = _shared_rq.CommittedStatus();
             _626 = _624 == 1u;
         }
         else
@@ -248,7 +245,6 @@ void comp_main()
             float _666 = asfloat(heap_ByteAddressBuffer(_641).Load<uint>((min(((_659 < _650) ? 276u : _659), 2147483584u) >> 2u) * 4 + 0));
             uint _667 = 280u + _650;
             float _674 = asfloat(heap_ByteAddressBuffer(_641).Load<uint>((min(((_667 < _650) ? 280u : _667), 2147483584u) >> 2u) * 4 + 0));
-            _42[_583] = 4294967295u;
             float _675 = (-0.0f) - _658;
             float _676 = mad(_675, _629, _433);
             float _677 = (-0.0f) - _666;
@@ -263,13 +259,13 @@ void comp_main()
             {
                 RayDesc _3ident = {float3(_676, _678, _680), 0.0f, float3(_682, _683, _681), _630};
                 // Site 2 (console entry 0xc30): structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_FRONT_FACING_TRIANGLES, mask 0x40.
-                _715.TraceRayInline(_32, 37u, 64u, _3ident);
+                _shared_rq.TraceRayInline(_32, 37u, 64u, _3ident);
                 bool _719;
                 do
                 {
-                    _719 = _715.Proceed();
+                    _719 = _shared_rq.Proceed();
                 } while (_719);
-                uint _720 = _715.CommittedStatus();
+                uint _720 = _shared_rq.CommittedStatus();
                 _722 = _720 == 1u;
             }
             else

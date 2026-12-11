@@ -1241,6 +1241,9 @@ struct Lower<'a> {
     /// The queries of the sites with a candidate body, by site ordinal
     /// ([`rayquery::OpenQuery`]).
     ray_queries: HashMap<u32, rayquery::OpenQuery>,
+    /// Shared entry-block `AllocateRayQuery` handle reused across sequential
+    /// non-overlapping ray-query sites to avoid per-site LDS stack bloat in RADV.
+    shared_rq: Option<V>,
     /// The [`super::shader::USER_ZERO`] dword once loaded, and whether it is
     /// being loaded ([`Self::user_at`]).
     user_zero: Option<V>,
@@ -3778,6 +3781,7 @@ impl<'a> Lower<'a> {
             round16: &shared.round16,
             mode16: Some(0),
             ray_queries: HashMap::new(),
+            shared_rq: None,
             user_zero: None,
             user_zero_loading: false,
             mesh_mode,
@@ -5742,7 +5746,7 @@ impl<'a> Lower<'a> {
     /// is live (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool, kind: &str, exact: bool) -> V {
         let c = self.cur;
-        if self.fast_fp() {
+        if self.fast_fp() || super::shader_opt() & super::FAST_F16 != 0 {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);

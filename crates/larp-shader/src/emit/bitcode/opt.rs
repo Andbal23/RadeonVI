@@ -1670,7 +1670,7 @@ impl Module {
             return self.replace_with_umin(i, x, 64, changed);
         }
         let v = V::Inst(i);
-        if self.fast_fp
+        if (self.fast_fp || self.fast_f16)
             && let Some(bits) = self.unary_arg(v, "dx.op.legacyF16ToF32", 131)
         {
             return self.widened_half_source(bits);

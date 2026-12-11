@@ -7,11 +7,14 @@ Includes Play & Status, Graphics & Tuning, PortWatch Labs (Lab Runs + Sanitized 
 
 from __future__ import annotations
 
+import copy
+import getpass
 import json
 import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import urllib.error
@@ -33,19 +36,103 @@ DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "vodka-linux-amd" / "data"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "vodka-linux-amd"
 DEFAULT_LOG_PATH = Path("/tmp/vodka_amd_play.log")
 PORTWATCH_PORTAL_URL = "https://playability.minixs.dev"
+PORTWATCH_VI_URL = "https://github.com/4lwayz/portwatch-vi"
+FORK_REPO_URL = "https://github.com/Andbal23/vodka"
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _HOME_UNIX_RE = re.compile(r"/home/[A-Za-z0-9._-]+")
-_HOME_WIN_RE = re.compile(r"(?:[A-Za-z]:\\home\\[A-Za-z0-9._-]+|C:\\users\\[A-Za-z0-9._-]+)", re.IGNORECASE)
+_HOME_WIN_RE = re.compile(
+    r"(?:[A-Za-z]:\\{1,2}home\\{1,2}[A-Za-z0-9._-]+|C:\\{1,2}users\\{1,2}[A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+_MOUNT_UNIX_RE = re.compile(r"/(?:run/media|media|mnt)/[^\s\"'<>|;,\]]+")
+_MOUNT_WIN_RE = re.compile(
+    r"[A-Za-z]:\\{1,2}(?:run\\{1,2}media|media|mnt)\\{1,2}[^\s\"'<>|;,\]]+",
+    re.IGNORECASE,
+)
+_WINE_DRIVE_RE = re.compile(r"(?<![A-Za-z0-9_])[D-Yd-y]:\\{1,2}[^\s\"'<>|;,\]]+")
+_TMP_SESSION_RE = re.compile(r"/tmp/claude-[^\s\"'<>|;,\]]+")
 _EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
-_IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+# Match valid IPv4 addresses (first octet >= 10, each octet 0-255) so 4-part
+# version strings like 1.0.2.1 or 3.1.6.0 are preserved intact.
+_IPV4_RE = re.compile(
+    r"(?<![A-Za-z0-9_.\-/])"
+    r"(?:(?:1\d\d|2[0-4]\d|25[0-5]|[1-9]\d)\.)"
+    r"(?:(?:1\d\d|2[0-4]\d|25[0-5]|[1-9]?\d)\.){2}"
+    r"(?:1\d\d|2[0-4]\d|25[0-5]|[1-9]?\d)"
+    r"(?![A-Za-z0-9_.])"
+)
+_VERSION_PREFIX_RE = re.compile(r"(?:mesa|radv|vkd3d|version|ver|build|driver|api|v)\s*[:=]?\s*$", re.IGNORECASE)
 
 
-def scrub_log_text(text: str) -> str:
+def _runtime_identity_patterns() -> tuple[re.Pattern[str] | None, re.Pattern[str] | None]:
+    user_rx = None
+    try:
+        user = os.environ.get("USER") or getpass.getuser()
+        if user and len(user) >= 3 and user.lower() not in ("root", "user", "admin", "linux"):
+            user_rx = re.compile(rf"\b{re.escape(user)}\b", re.IGNORECASE)
+    except Exception:
+        pass
+    host_rx = None
+    try:
+        host = socket.gethostname().split(".", 1)[0]
+        if host and len(host) >= 3 and host.lower() not in ("localhost", "archlinux", "linux"):
+            host_rx = re.compile(rf"\b{re.escape(host)}\b", re.IGNORECASE)
+    except Exception:
+        pass
+    return user_rx, host_rx
+
+
+def scrub_log_text(text: str, strip_ansi: bool = True) -> str:
+    if strip_ansi:
+        text = _ANSI_RE.sub("", text)
     text = _HOME_UNIX_RE.sub("/home/[USER]", text)
-    text = _HOME_WIN_RE.sub(r"C:\\users\\[USER]", text)
+    text = _HOME_WIN_RE.sub(lambda _m: r"C:\users\[USER]", text)
+    text = _MOUNT_UNIX_RE.sub("/mnt/[MOUNT]", text)
+    text = _MOUNT_WIN_RE.sub(lambda _m: r"Z:\[MOUNT]", text)
+    text = _WINE_DRIVE_RE.sub(lambda _m: r"[DRIVE]\[PATH]", text)
+    text = _TMP_SESSION_RE.sub("/tmp/[SESSION]", text)
     text = _EMAIL_RE.sub("[EMAIL]", text)
-    text = _IPV4_RE.sub("[IP]", text)
+
+    def _replace_ip(match: re.Match[str]) -> str:
+        val = match.group(0)
+        if val == "127.0.0.1":
+            return val
+        prefix = text[max(0, match.start() - 16) : match.start()]
+        if _VERSION_PREFIX_RE.search(prefix):
+            return val
+        return "[IP]"
+
+    text = _IPV4_RE.sub(_replace_ip, text)
+    user_rx, host_rx = _runtime_identity_patterns()
+    if host_rx is not None:
+        text = host_rx.sub("[HOST]", text)
+    if user_rx is not None:
+        text = user_rx.sub("[USER]", text)
     return text
+
+
+def _scrub_obj(obj):
+    if isinstance(obj, str):
+        return scrub_log_text(obj)
+    if isinstance(obj, list):
+        return [_scrub_obj(v) for v in obj]
+    if isinstance(obj, dict):
+        return {k: _scrub_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def _sanitize_run_record(run: dict, has_log: bool = False, shot_names: list[str] | None = None) -> dict:
+    clean = _scrub_obj(copy.deepcopy(run))
+    clean["log_path"] = "play.log" if has_log else ""
+    attachments = clean.setdefault("attachments", {})
+    if shot_names is not None:
+        attachments["screenshots"] = [f"screenshots/{name}" for name in shot_names]
+        attachments["has_4k_evidence"] = len(shot_names) > 0
+    elif isinstance(attachments.get("screenshots"), list):
+        attachments["screenshots"] = [f"screenshots/{Path(s).name}" for s in attachments["screenshots"]]
+    clean.setdefault("repo_url", FORK_REPO_URL)
+    return clean
 
 
 def format_markdown_report(run: dict) -> str:
@@ -55,10 +142,16 @@ def format_markdown_report(run: dict) -> str:
     stab = run.get("stability", {})
     static = perf.get("static", {})
     spin = perf.get("spin", {})
+    repo_url = run.get("repo_url", FORK_REPO_URL)
+    commit = run.get("git_commit", "")
+    repo_str = f"[{repo_url}]({repo_url})" + (f" (`{commit}`)" if commit else "")
+    stack_parts = [p for p in (hw.get("driver"), hw.get("kernel") and f"Kernel {hw['kernel']}", hw.get("proton"), hw.get("vkd3d") and f"vkd3d {hw['vkd3d']}", hw.get("display_session")) if p]
+    stack_line = f"- **Linux Stack:** {' | '.join(stack_parts)}\n" if stack_parts else ""
     return (
         f"### VODKA Linux + AMD — PortWatch Lab Report (`{run.get('id', 'unknown')}`)\n"
-        f"- **Preset:** `{run.get('preset', 'custom')}` | **Layer:** `{run.get('layer_version', 'vodka-linux-amd')}`\n"
+        f"- **Preset:** `{run.get('preset', 'custom')}` | **Layer:** `{run.get('layer_version', 'vodka-linux-amd')}` | **Repo:** {repo_str}\n"
         f"- **Hardware:** {hw.get('gpu', 'AMD GPU')} ({hw.get('vram_gb', '?')} GB VRAM) | {hw.get('cpu', 'CPU')} | {hw.get('ram_gb', '?')} GB RAM | {hw.get('os', 'Linux')}\n"
+        f"{stack_line}"
         f"- **Settings:** {cfg.get('resolution', '?')} | {cfg.get('display', '?')} | {cfg.get('upscaler', '?')} | FG: {cfg.get('frame_gen', 'Off')} | RT: {cfg.get('ray_tracing', 'HW-RT')}\n"
         f"- **Overall Performance:** **{perf.get('avg_fps', '?')} avg FPS** | **1% Low: {perf.get('p1_low_fps', '?')} FPS** | **0.1% Low: {perf.get('p01_low_fps', '?')} FPS** | Avg Frame: {perf.get('avg_frametime_ms', '?')} ms\n"
         f"- **Static Baseline:** {static.get('avg_fps', '?')} avg FPS (1% Low: {static.get('p1_low_fps', '?')}, 0.1% Low: {static.get('p01_low_fps', '?')}, Med Present: {static.get('median_present_ms', '?')} ms)\n"
@@ -71,19 +164,26 @@ def export_sanitized_zip(run: dict, exports_dir: Path) -> Path:
     exports_dir.mkdir(parents=True, exist_ok=True)
     run_id = run.get("id", f"lab-{int(datetime.now().timestamp())}")
     zip_path = exports_dir / f"vodka-{run_id}.zip"
-    clean_run = json.loads(scrub_log_text(json.dumps(run, indent=2)))
     log_raw = run.get("log_path", "")
     log_path = Path(log_raw) if log_raw else None
-    scrubbed_log = scrub_log_text(log_path.read_text(encoding="utf-8", errors="replace")) if (log_path and log_path.is_file()) else ""
+    scrubbed_log = (
+        scrub_log_text(log_path.read_text(encoding="utf-8", errors="replace"), strip_ansi=True)
+        if (log_path and log_path.is_file())
+        else ""
+    )
+    valid_shots: list[Path] = []
+    for shot in run.get("attachments", {}).get("screenshots", []):
+        sp = Path(shot)
+        if sp.is_file():
+            valid_shots.append(sp)
+    clean_run = _sanitize_run_record(run, has_log=bool(scrubbed_log), shot_names=[sp.name for sp in valid_shots])
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("lab_run.json", json.dumps(clean_run, indent=2))
         zf.writestr("report.md", format_markdown_report(clean_run))
         if scrubbed_log:
             zf.writestr("play.log", scrubbed_log)
-        for shot in run.get("attachments", {}).get("screenshots", []):
-            sp = Path(shot)
-            if sp.is_file():
-                zf.write(sp, arcname=f"screenshots/{sp.name}")
+        for sp in valid_shots:
+            zf.write(sp, arcname=f"screenshots/{sp.name}")
     return zip_path
 
 
@@ -407,6 +507,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             ("Copy PortWatch Markdown", self._on_copy_lab_md, None),
             ("Upload Selected Run", self._on_upload_lab_run, None),
             ("Open Playability Portal", self._on_open_portal, None),
+            ("Open PortWatch VI", self._on_open_portwatch_vi, None),
         ]:
             b = Gtk.Button(label=label)
             if css:
@@ -569,7 +670,8 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             self.toast("Enter a Labs upload URL first (or use Export Sanitized Zip)")
             return
         save_env_file(LINUX_ENV_PATH, {"LABS_UPLOAD_URL": url})
-        payload = scrub_log_text(json.dumps(run)).encode("utf-8")
+        clean_run = _sanitize_run_record(run, has_log=False)
+        payload = json.dumps(clean_run).encode("utf-8")
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:
@@ -579,6 +681,9 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
 
     def _on_open_portal(self, _btn: Gtk.Button) -> None:
         subprocess.Popen(["xdg-open", PORTWATCH_PORTAL_URL])
+
+    def _on_open_portwatch_vi(self, _btn: Gtk.Button) -> None:
+        subprocess.Popen(["xdg-open", PORTWATCH_VI_URL])
 
     def _append_log(self, text: str) -> None:
         end = self.log_buffer.get_end_iter()

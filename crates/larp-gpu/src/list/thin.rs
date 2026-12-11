@@ -434,8 +434,14 @@ static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
 
 
-/// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists of ours no recording uses, split by direct (0) and async compute (1)
+/// so a `DIRECT` back-list is never reused for a `COMPUTE` recording (or vice versa).
+static BACKS: [Mutex<Vec<usize>>; 2] = [Mutex::new(Vec::new()), Mutex::new(Vec::new())];
+
+#[inline]
+fn backs_slot(kind: u32) -> usize {
+    usize::from(kind == 2 && crate::queues::async_compute())
+}
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -637,8 +643,9 @@ impl Drop for Recording {
                 super::close(inner.back as This);
             }
             const BACKS_MOST: usize = 256;
+            let slot = backs_slot(self.kind);
             let keep = {
-                let mut backs = held(&BACKS);
+                let mut backs = held(&BACKS[slot]);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
@@ -655,8 +662,8 @@ impl Drop for Recording {
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
-        // SAFETY: a list of ours nobody uses.
+    if let Some(back) = held(&BACKS[backs_slot(kind)]).pop() {
+        // SAFETY: a list of ours nobody uses; its host list matches `backs_slot(kind)`.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;
     }

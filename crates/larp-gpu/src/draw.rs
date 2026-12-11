@@ -6114,11 +6114,6 @@ impl State {
                 && table_plan.half_dwords.is_empty()
                 && reach as usize <= built.words.len()
                 && (built.counts == now || built.lasts_mask & built.counts.dirty_mask(now) == 0)
-                && (built.owed == 0
-                    || (built.found.is_empty()
-                        && (0..built.owing.len().min(table_plan.named_bits.len()))
-                            .all(|i| built.owing[i] & table_plan.named_bits[i] == 0)
-                        && picks.iter().all(|&k| !built.owes(k))))
             {
                 let needs_byte_views = !built.bytes.is_empty()
                     && (table_plan.every_slot
@@ -6129,18 +6124,51 @@ impl State {
                                 && (table_plan.named_bits.get(idx).is_some_and(|w| w & bit != 0)
                                     || picks.contains(&k))
                         }));
+                let has_owed_work = built.owed != 0
+                    && (!built.found.is_empty()
+                        || (0..built.owing.len().min(table_plan.named_bits.len()))
+                            .any(|i| built.owing[i] & table_plan.named_bits[i] != 0)
+                        || picks.iter().any(|&k| built.owes(k)));
+                let own_key = (built.chunk, built.offset, table_plan_ptr);
                 let cached_own = if cfg!(not(feature = "diagnostics"))
                     && needs_byte_views
                     && single_table_stage
                     && picks.is_empty()
                 {
-                    let key = (built.chunk, built.offset, table_plan_ptr);
-                    self.own_table_cache.get(&key).copied()
+                    self.own_table_cache.get(&own_key).copied()
                 } else {
                     None
                 };
                 if !needs_byte_views || cached_own.is_some() {
-                    if let Some(built) = self.built_mut_opt(compute, at) {
+                    // Only lock a persistent table's rewrite guard when we actually
+                    // read table memory to make owed entries readable.
+                    let _table = if has_owed_work {
+                        match described {
+                            Described::Persistent(i) => crate::list::table_reading(i),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    #[cfg(feature = "diagnostics")]
+                    let pipeline = self.pipeline;
+                    // Split-borrow `seen`, `live`, and `built` in place so standing
+                    // tables with owed entries avoid `2× mem::replace` of 256B `Built`
+                    // and the full `stand()` path (~5,500 binds/frame).
+                    let seen = &mut self.seen;
+                    let live = &self.live;
+                    let built = match at {
+                        At::Slot(s) => self.table_slots[usize::from(compute)].get_mut(usize::from(s)).map(|s| &mut *s.built),
+                        At::Persistent(i) => {
+                            let idx = i as usize;
+                            if idx < PERSISTENT_FAST {
+                                self.persistent_fast.get_mut(idx).and_then(|s| s.as_deref_mut())
+                            } else {
+                                self.persistent.get_mut(&i).map(|b| &mut **b)
+                            }
+                        }
+                    };
+                    if let Some(built) = built {
                         if built.counts != now {
                             if built.counts.buffers != now.buffers || built.counts.textures != now.textures {
                                 crate::tablefill::add(crate::tablefill::N::Emptied, 1);
@@ -6150,10 +6178,78 @@ impl State {
                             }
                             built.counts = now;
                         }
-                        crate::tablefill::add(crate::tablefill::N::Found, 1);
-                        if built.owed == 0 {
-                            built.found.clear();
-                            crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                        if !has_owed_work {
+                            crate::tablefill::add(crate::tablefill::N::Found, 1);
+                            if built.owed == 0 {
+                                built.found.clear();
+                                crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                            }
+                        } else {
+                            let in_heap = entries_in(heap, table);
+                            let mut worked = 0u64;
+                            let mut work = |built: &mut Built, k: u32| {
+                                let i = usize::from(built.at[k as usize]) - 1;
+                                let e = built.entries[i];
+                                worked += 1;
+                                let title_k = (k < in_heap).then_some(first + k);
+                                let handle_k = table + u64::from(k) * 32;
+                                if let Some(lasts) = read_entry_with(
+                                    seen,
+                                    live,
+                                    list,
+                                    title_k,
+                                    built.words[k as usize],
+                                    handle_k,
+                                    entry_kind(e),
+                                ) {
+                                    built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
+                                    built.lasts_mask |= 1u8 << (lasts as u8);
+                                    built.owed -= 1;
+                                    built.owing[k as usize / 64] &= !(1 << (k % 64));
+                                }
+                            };
+                            let names = |k: u32| {
+                                table_plan.named_bits.get(k as usize / 64).is_some_and(|w| w & (1u64 << (k % 64)) != 0)
+                            };
+                            if built.found.is_empty() {
+                                for at_w in 0..built.owing.len().min(table_plan.named_bits.len()) {
+                                    let mut both = built.owing[at_w] & table_plan.named_bits[at_w];
+                                    while both != 0 {
+                                        work(built, at_w as u32 * 64 + both.trailing_zeros());
+                                        both &= both - 1;
+                                    }
+                                }
+                                for &k in picks {
+                                    if !names(k) && built.owes(k) {
+                                        work(built, k);
+                                    }
+                                }
+                            } else {
+                                for at_w in 0..built.owing.len().min(table_plan.named_bits.len()) {
+                                    let mut both = built.owing[at_w]
+                                        & table_plan.named_bits[at_w]
+                                        & !built.found.get(at_w).copied().unwrap_or(0);
+                                    while both != 0 {
+                                        work(built, at_w as u32 * 64 + both.trailing_zeros());
+                                        both &= both - 1;
+                                    }
+                                }
+                                for &k in picks {
+                                    if !names(k)
+                                        && built.owes(k)
+                                        && !built.found.get(k as usize / 64).is_some_and(|w| w & (1u64 << (k % 64)) != 0)
+                                    {
+                                        work(built, k);
+                                    }
+                                }
+                                built.found.clear();
+                            }
+                            if worked == 0 {
+                                crate::tablefill::add(crate::tablefill::N::Found, 1);
+                            } else {
+                                crate::tablefill::add(crate::tablefill::N::Worked, 1);
+                                crate::tablefill::add(crate::tablefill::N::WorkedEntries, worked);
+                            }
                         }
                         if let Some((own_chunk, own_offset, own_len)) = cached_own {
                             starts.push(Placed {
@@ -6182,7 +6278,7 @@ impl State {
                                     && let Some(View::Constant(address, size)) = crate::descriptor::view(table + k as u64 * 32)
                                 {
                                     let place = (std::ptr::from_ref(t) as usize, slot, dword);
-                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(self.pipeline, t));
+                                    crate::constcheck::read_past(place, address, size, end, computed, || program_of(pipeline, t));
                                 }
                             }
                         }
@@ -6773,39 +6869,7 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<Lasts> {
-        use crate::descriptor::stage;
-        if title.is_none() {
-            return Some(Lasts::List);
-        }
-        if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
-        {
-            if self.seen.named.test(n)
-                && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
-            {
-                #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
-                count_view(Sight::Repeat);
-                return Some(lasts);
-            }
-            if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
-            {
-                return match readable(list, kind, taken.view(), Some(&taken)) {
-                    Some(steady) if self.seen.named.test(n) => {
-                        self.seen.made_ready(list, n, steady);
-                        Some(steady.lasts())
-                    }
-                    _ => None,
-                };
-            }
-        }
-        match crate::descriptor::view(handle) {
-            Some(View::Constant(..)) | None => Some(Lasts::List),
-            Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
-        }
+        read_entry_with(&mut self.seen, &self.live, list, title, word, handle, kind)
     }
 
     /// The list at `at` (a root slot's of graphics or of compute, or a
@@ -8169,6 +8233,82 @@ impl Built {
     /// Whether the entry at slot `k` of the table is owed.
     fn owes(&self, k: u32) -> bool {
         self.owing.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0)
+    }
+}
+
+/// Split-borrowable body of [`State::read_entry`] so `stage_lists` can satisfy
+/// owed entries on a standing `Built` table in place without swapping `Built` out.
+#[inline]
+fn read_entry_with(
+    seen: &mut Seen,
+    live: &crate::descriptor::stage::Live,
+    list: &HostList,
+    title: Option<u32>,
+    word: u32,
+    handle: u64,
+    kind: ResourceType,
+) -> Option<Lasts> {
+    use crate::descriptor::stage;
+    if title.is_none() {
+        return Some(Lasts::List);
+    }
+    if let Some(r) = crate::descriptor::staged_record(handle)
+        && let Some(q) = stage::quick(&r)
+        && q.index == word
+        && let Some(n) = stage::numbered(word)
+    {
+        if seen.named.test(n)
+            && let Some(lasts) = seen.ready(list, n, kind, q.texture)
+        {
+            #[cfg(feature = "diagnostics")]
+            repeat_checked_with(seen, live, list, &r, !q.texture);
+            count_view(Sight::Repeat);
+            return Some(lasts);
+        }
+        if let Some(taken) = stage::find(&r, live)
+            && taken.index() == word
+        {
+            return match readable(list, kind, taken.view(), Some(&taken)) {
+                Some(steady) if seen.named.test(n) => {
+                    seen.made_ready(list, n, steady);
+                    Some(steady.lasts())
+                }
+                _ => None,
+            };
+        }
+    }
+    match crate::descriptor::view(handle) {
+        Some(View::Constant(..)) | None => Some(Lasts::List),
+        Some(view) => readable(list, kind, &view, None).map(Steady::lasts),
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn repeat_checked_with(
+    seen: &Seen,
+    live: &crate::descriptor::stage::Live,
+    list: &HostList,
+    r: &crate::descriptor::Record,
+    refreshed: bool,
+) {
+    use crate::descriptor::host::drawstat;
+    drawstat::add(drawstat::REPEAT_COMPARED, 1);
+    let Some(taken) = crate::descriptor::stage::find(r, live) else {
+        return;
+    };
+    let Some(((shadow, address, len), _, _)) = taken.answer().filter(|_| refreshed) else {
+        return;
+    };
+    if !shadow.refresh_asked(list, address, len) {
+        repeat_differs("a staged buffer view's refresh or its copy's hold", address, list.refresh_key().1);
+    }
+    if let Some(object) = shadow.object()
+        && object.in_class()
+        && seen.opened == crate::bufobj::opened()
+        && object.lock_open()
+        && !list.noted_open_use(object)
+    {
+        repeat_differs("a buffer object's use under an open write lock", address, seen.opened);
     }
 }
 

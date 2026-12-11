@@ -197,6 +197,11 @@ const FAST_MUL_LEGACY: u32 = 256;
 /// emulations.
 pub(crate) const FAST_FP: u32 = 512;
 
+/// Lower f32-to-f16 narrowings to the 1-op `dx.op.legacyF32ToF16` hardware
+/// intrinsic (`v_cvt_pkrtz_f16_f32` on RDNA2) and fold `legacyF16ToF32`
+/// round-trips without turning on global `fast` float flags.
+pub(crate) const FAST_F16: u32 = 16384;
+
 /// The lowering and clean-up passes that run before DXIL is written.
 /// `LARP_SHADER_OPT`:
 /// - unset: every pass.
@@ -220,6 +225,8 @@ pub(crate) const FAST_FP: u32 = 512;
 ///   4096 coalescing contiguous raw SRV loads (`WIDE`) and Wave32 cooperative
 ///   interval scan loop rewriting.
 ///   8192 raw SRV load reuse across write-free dominated blocks (`DOM_LOADS`).
+///   16384 1-op hardware `legacyF32ToF16` lowering (`v_cvt_pkrtz_f16_f32` on RDNA2)
+///   and `f16` round-trip folding without global `fast` float flags (`FAST_F16`).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -228,7 +235,11 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| {
         let env = std::env::var("LARP_SHADER_OPT").ok();
         if env.is_none() && host_amd() {
-            return bitcode::opt::ALL;
+            // RADV-safe AMD default: keeps strict IEEE f32 semantics (no global `fast`
+            // flags) while enabling guarded `FAST_MUL_LEGACY` and 1-op RDNA2 hardware
+            // `legacyF32ToF16` + `f16` round-trip folding. Override with `LARP_SHADER_OPT`
+            // (e.g. `16383` for full `FAST_FP`, `15615` for previous baseline).
+            return bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_F16;
         }
         parse_shader_opt(env.as_deref())
     })
@@ -243,7 +254,7 @@ fn parse_shader_opt(value: Option<&str>) -> u32 {
             Some(hex) => u32::from_str_radix(hex, 16).ok(),
             None => v.parse().ok(),
         });
-    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP;
+    let all = bitcode::opt::ALL | FAST_MUL_LEGACY | FAST_FP | FAST_F16;
     parsed.map_or(all, |n| n & all)
 }
 
@@ -267,6 +278,16 @@ fn fast_fp_is_on_by_default_and_can_be_disabled() {
     assert_eq!(parse_shader_opt(Some("512")), FAST_FP);
     assert_eq!(parse_shader_opt(Some("0")), 0);
     assert_eq!(parse_shader_opt(Some("511")) & FAST_FP, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn fast_f16_bit_is_parsed_independently() {
+    assert_ne!(parse_shader_opt(None) & FAST_F16, 0);
+    assert_eq!(parse_shader_opt(Some("0x4000")), FAST_F16);
+    assert_eq!(parse_shader_opt(Some("16384")), FAST_F16);
+    assert_eq!(parse_shader_opt(Some("15615")) & FAST_F16, 0);
+    assert_eq!(parse_shader_opt(Some("16383")) & FAST_FP, FAST_FP);
 }
 
 /// `LARP_SHADER_LOOP_LIMIT`'s value; the default when it is unset,

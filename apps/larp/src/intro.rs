@@ -7,8 +7,12 @@
 //! the title already handles by moving on.
 //!
 //! `LARP_SKIP_INTRO`:
-//! - unset or `0`: nothing is skipped (movies are only logged);
-//! - `1`: the movies listed in [`BOOT_MOVIES`] are skipped;
+//! - unset, `0`, or `off`: nothing is skipped (movies are only logged);
+//! - `boot` or `1`: skips the title's boot/splash memory movies (opened before
+//!   `crate::hooks::world_started` with both `BINKFROMMEMORY` and the boot
+//!   flag bit `0x8` set, capped to the first 8 opens), leaving the 44 menu/UI
+//!   movies (`flags 0x4104440`) intact;
+//! - `first:<N>`: skips the first `N` movies opened before `world_started`;
 //! - `all`: every movie opened before the title builds its render phases
 //!   (the start was pressed, `crate::hooks::world_started`) is skipped;
 //! - otherwise a comma-separated list of name fragments (case ignored).
@@ -25,10 +29,12 @@ const BINK_FILE_HANDLE: u32 = 0x0080_0000;
 /// `BINKFROMMEMORY`: the name argument points at the movie's bytes in
 /// memory (the title reads its movies out of its archives itself).
 const BINK_FROM_MEMORY: u32 = 0x0400_0000;
-
-/// Name fragments of the movies the title plays before its menus (filled
-/// from logged runs; matched case-insensitively against the opened name).
-const BOOT_MOVIES: &[&str] = &[];
+/// Flag bit set on the 4 boot splash movies (`0x4104448`) and clear on the
+/// 44 menu/UI movies (`0x4104440`) opened afterwards.
+const BINK_BOOT_FLAG: u32 = 0x0000_0008;
+/// Belt-and-suspenders upper bound on how many pre-world opens `Skip::Boot`
+/// can match (the title currently opens 4 boot movies before its menu).
+const BOOT_OPENED_LIMIT: usize = 8;
 
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 static OPENED: AtomicUsize = AtomicUsize::new(0);
@@ -39,6 +45,8 @@ type OpenWithOptions = unsafe extern "system" fn(*const c_char, *const c_void, u
 #[derive(Debug, PartialEq, Eq)]
 enum Skip {
     Off,
+    Boot,
+    First(usize),
     BeforeWorld,
     Fragments(Vec<String>),
 }
@@ -46,8 +54,15 @@ enum Skip {
 fn parse_skip(value: Option<&str>) -> Skip {
     match value.map(str::trim) {
         None | Some("") | Some("0") => Skip::Off,
+        Some(v) if v.eq_ignore_ascii_case("off") => Skip::Off,
         Some(v) if v.eq_ignore_ascii_case("all") => Skip::BeforeWorld,
-        Some("1") => Skip::Fragments(BOOT_MOVIES.iter().map(|s| s.to_ascii_lowercase()).collect()),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("boot") => Skip::Boot,
+        Some(v) if v.len() >= 6 && v.is_char_boundary(6) && v[..6].eq_ignore_ascii_case("first:") => {
+            match v[6..].trim().parse::<usize>() {
+                Ok(0) | Err(_) => Skip::Off,
+                Ok(n) => Skip::First(n),
+            }
+        }
         Some(v) => Skip::Fragments(
             v.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()).collect(),
         ),
@@ -59,9 +74,16 @@ fn skip() -> &'static Skip {
     SKIP.get_or_init(|| parse_skip(std::env::var("LARP_SKIP_INTRO").ok().as_deref()))
 }
 
-fn wanted(rule: &Skip, name: &str, world_started: bool) -> bool {
+fn wanted(rule: &Skip, name: &str, flags: u32, opened: usize, world_started: bool) -> bool {
     match rule {
         Skip::Off => false,
+        Skip::Boot => {
+            !world_started
+                && (flags & BINK_FROM_MEMORY != 0)
+                && (flags & BINK_BOOT_FLAG != 0)
+                && opened <= BOOT_OPENED_LIMIT
+        }
+        Skip::First(limit) => !world_started && opened <= *limit,
         Skip::BeforeWorld => !world_started,
         Skip::Fragments(list) => {
             let name = name.to_ascii_lowercase();
@@ -94,7 +116,7 @@ unsafe extern "system" fn open_with_options(name: *const c_char, options: *const
     let movie = unsafe { describe(name, flags) };
     let n = OPENED.fetch_add(1, Ordering::Relaxed) + 1;
     let world = crate::hooks::world_started();
-    if wanted(skip(), &movie, world) {
+    if wanted(skip(), &movie, flags, n, world) {
         let s = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
         tracing::info!(movie = %movie, flags = format_args!("{flags:#x}"), opened = n, skipped = s, "bink: movie skipped (LARP_SKIP_INTRO)");
         return std::ptr::null_mut();
@@ -126,22 +148,46 @@ pub fn install(image: &larp_loader::LoadedImage) {
 mod tests {
     use super::*;
 
+    const BOOT_FLAGS: u32 = 0x0410_4448;
+    const MENU_FLAGS: u32 = 0x0410_4440;
+
     #[test]
     fn skip_settings_parse() {
         assert_eq!(parse_skip(None), Skip::Off);
         assert_eq!(parse_skip(Some(" 0 ")), Skip::Off);
+        assert_eq!(parse_skip(Some("OFF")), Skip::Off);
+        assert_eq!(parse_skip(Some("1")), Skip::Boot);
+        assert_eq!(parse_skip(Some("BOOT")), Skip::Boot);
+        assert_eq!(parse_skip(Some("first:4")), Skip::First(4));
+        assert_eq!(parse_skip(Some("FIRST: 4")), Skip::First(4));
+        assert_eq!(parse_skip(Some("first:0")), Skip::Off);
         assert_eq!(parse_skip(Some("ALL")), Skip::BeforeWorld);
         assert_eq!(parse_skip(Some("Legal, rockstar ,")), Skip::Fragments(vec!["legal".into(), "rockstar".into()]));
     }
 
     #[test]
     fn skip_rules_match() {
+        // Boot rule skips the 4 pre-world boot memory movies (0x4104448)
+        // and leaves the 44 menu/UI movies (0x4104440) and in-world movies intact.
+        assert!(wanted(&Skip::Boot, "memory movie at 0x1000", BOOT_FLAGS, 1, false));
+        assert!(wanted(&Skip::Boot, "memory movie at 0x1000", BOOT_FLAGS, 4, false));
+        assert!(wanted(&Skip::Boot, "memory movie at 0x1000", BOOT_FLAGS, 8, false));
+        assert!(!wanted(&Skip::Boot, "memory movie at 0x1000", BOOT_FLAGS, 9, false));
+        assert!(!wanted(&Skip::Boot, "memory movie at 0x1000", MENU_FLAGS, 5, false));
+        assert!(!wanted(&Skip::Boot, "memory movie at 0x1000", BOOT_FLAGS, 1, true));
+        assert!(!wanted(&Skip::Boot, "movies/intro.bk2", BINK_BOOT_FLAG, 1, false));
+
+        // First(N) skips the first N pre-world movies regardless of flags.
+        assert!(wanted(&Skip::First(4), "memory movie at 0x1000", BOOT_FLAGS, 4, false));
+        assert!(!wanted(&Skip::First(4), "memory movie at 0x1000", MENU_FLAGS, 5, false));
+        assert!(!wanted(&Skip::First(4), "memory movie at 0x1000", BOOT_FLAGS, 1, true));
+
         let frags = Skip::Fragments(vec!["intro".into()]);
-        assert!(wanted(&frags, "movies/INTRO_01.bk2", true));
-        assert!(!wanted(&frags, "movies/loading.bk2", false));
-        assert!(wanted(&Skip::BeforeWorld, "anything", false));
-        assert!(!wanted(&Skip::BeforeWorld, "anything", true));
-        assert!(!wanted(&Skip::Off, "movies/intro.bk2", false));
+        assert!(wanted(&frags, "movies/INTRO_01.bk2", 0, 1, true));
+        assert!(!wanted(&frags, "movies/loading.bk2", 0, 1, false));
+        assert!(wanted(&Skip::BeforeWorld, "anything", MENU_FLAGS, 20, false));
+        assert!(!wanted(&Skip::BeforeWorld, "anything", MENU_FLAGS, 20, true));
+        assert!(!wanted(&Skip::Off, "movies/intro.bk2", BOOT_FLAGS, 1, false));
     }
 
     #[test]

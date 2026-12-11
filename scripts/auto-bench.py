@@ -18,6 +18,7 @@ import argparse
 import fcntl
 import json
 import os
+import platform
 import re
 import shutil
 import signal
@@ -28,6 +29,9 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+
+FORK_REPO_URL = "https://github.com/Andbal23/vodka"
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 EV_SYN = 0x00
 EV_KEY = 0x01
@@ -186,7 +190,8 @@ def summarize_phase(lines: list[str]) -> dict:
     fps_vals, ms_vals, prep_vals, draws_vals, dropped_vals, making_vals = [], [], [], [], [], []
     med_vals, p95_vals, p99_vals, max_vals = [], [], [], []
     card_times = []
-    for line in lines:
+    for raw_line in lines:
+        line = ANSI_RE.sub("", raw_line)
         if m := FPS_RE.search(line):
             draws = int(m.group("draws"))
             if draws >= 500:
@@ -230,7 +235,42 @@ def summarize_phase(lines: list[str]) -> dict:
     }
 
 
-def detect_hardware() -> dict:
+def _read_env_key(root: Path, key: str) -> str:
+    if key in os.environ and os.environ[key]:
+        return os.environ[key]
+    env_file = root / "linux.env"
+    if env_file.exists():
+        for raw in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if s.startswith("export "):
+                s = s[7:].strip()
+            if s.startswith(f"{key}="):
+                return s.split("=", 1)[1].strip().strip('"').strip("'")
+    return ""
+
+
+def _detect_git_meta(root: Path) -> dict[str, str]:
+    commit = ""
+    branch = ""
+    try:
+        commit = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--short=12", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        ).stdout.strip()
+        branch = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        ).stdout.strip()
+    except Exception:
+        pass
+    return {"repo_url": FORK_REPO_URL, "git_commit": commit, "git_branch": branch}
+
+
+def detect_hardware(root: Path | None = None, log_health: dict | None = None) -> dict:
     cpu = "Unknown CPU"
     try:
         for line in Path("/proc/cpuinfo").read_text(errors="replace").splitlines():
@@ -258,15 +298,51 @@ def detect_hardware() -> dict:
         except Exception:
             pass
     gpu = "AMD Radeon GPU"
+    driver = ""
     try:
-        out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=3).stdout
-        for line in out.splitlines():
-            if "VGA compatible controller" in line or "Display controller" in line:
-                if "AMD" in line or "ATI" in line or "Radeon" in line:
-                    gpu = line.split(":", 2)[-1].strip()
+        vk_env = os.environ.copy()
+        if root is not None:
+            mesa_icd = _read_env_key(root, "MESA_ICD")
+            if mesa_icd and Path(mesa_icd).is_file():
+                vk_env["VK_DRIVER_FILES"] = mesa_icd
+        vk_out = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=4, env=vk_env).stdout
+        cur_dev = ""
+        cur_drv = ""
+        cur_info = ""
+        for line in vk_out.splitlines():
+            s = line.strip()
+            if s.startswith("deviceName"):
+                cur_dev = s.split("=", 1)[1].strip()
+                cur_drv = ""
+                cur_info = ""
+            elif s.startswith("driverName"):
+                cur_drv = s.split("=", 1)[1].strip()
+            elif s.startswith("driverInfo"):
+                cur_info = s.split("=", 1)[1].strip()
+                if cur_drv.lower() == "radv" or "radeon" in cur_dev.lower() or "amd" in cur_dev.lower():
+                    if cur_dev:
+                        gpu = cur_dev
+                    driver = f"{cur_drv} ({cur_info})" if cur_drv and cur_info else (cur_info or cur_drv)
                     break
     except Exception:
         pass
+    if gpu == "AMD Radeon GPU":
+        try:
+            out = subprocess.run(["lspci"], capture_output=True, text=True, timeout=3).stdout
+            for line in out.splitlines():
+                if "VGA compatible controller" in line or "Display controller" in line:
+                    if "AMD" in line or "ATI" in line or "Radeon" in line:
+                        gpu = line.split(":", 2)[-1].strip()
+                        break
+        except Exception:
+            pass
+    if log_health and log_health.get("radv_driver"):
+        radv_ver = log_health["radv_driver"].split()[-1]
+        if not driver:
+            driver = log_health["radv_driver"]
+        elif radv_ver not in driver:
+            driver = f"{log_health['radv_driver']} (vulkaninfo: {driver})"
+
     os_name = "Linux"
     try:
         for line in Path("/etc/os-release").read_text(errors="replace").splitlines():
@@ -275,19 +351,76 @@ def detect_hardware() -> dict:
                 break
     except OSError:
         pass
-    return {"gpu": gpu, "vram_gb": vram_gb, "cpu": cpu, "ram_gb": ram_gb, "os": os_name}
+
+    kernel = platform.release() or "unknown"
+    proton = "unknown"
+    if root is not None:
+        pdir = _read_env_key(root, "PROTON_DIR")
+        if pdir:
+            proton = Path(os.path.expandvars(os.path.expanduser(pdir))).name
+        else:
+            compat = Path.home() / ".local" / "share" / "Steam" / "compatibilitytools.d"
+            for cand in sorted(compat.glob("GE-Proton*")):
+                if (cand / "files" / "bin" / "wine").is_file():
+                    proton = cand.name
+                    break
+
+    vkd3d = (log_health or {}).get("vkd3d_version") or (
+        "custom-vkd3d" if (root is not None and _read_env_key(root, "VKD3D_DLL_DIR")) else "proton-builtin"
+    )
+
+    if os.environ.get("WAYLAND_DISPLAY"):
+        session = "Wayland"
+    elif os.environ.get("DISPLAY"):
+        session = "X11"
+    else:
+        session = "Headless"
+    desktop = os.environ.get("XDG_CURRENT_DESKTOP", "").strip()
+    display_session = f"{session} ({desktop})" if desktop else session
+
+    return {
+        "gpu": gpu,
+        "vram_gb": vram_gb,
+        "driver": driver or "Mesa RADV",
+        "cpu": cpu,
+        "ram_gb": ram_gb,
+        "os": os_name,
+        "kernel": kernel,
+        "proton": proton,
+        "vkd3d": vkd3d,
+        "display_session": display_session,
+    }
 
 
 def parse_log_health(log_path: Path) -> dict:
-    text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    raw_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    text = ANSI_RE.sub("", raw_text)
     lines = text.splitlines()
     critical = sum(1 for l in lines if CRITICAL_RE.search(l))
     untrans = sum(1 for l in lines if "shader: does not translate" in l)
     quad_miss = sum(1 for l in lines if "quad mask variant: none" in l)
     hdr_active = any("swap chain: HDR10" in l for l in lines)
     fg_active = any("FSR frame generation: context made" in l for l in lines)
-    build_id = next((l.split('build="', 1)[1].rstrip('"') for l in lines if 'build="' in l), "vodka-linux-amd")
+    build_id = "vodka-linux-amd"
+    for l in lines:
+        if m := re.search(r'build="([^"]+)"', l):
+            build_id = m.group(1).rstrip(";")
+            break
+        if m := re.search(r"(VODKA-BUILD-ID:[^;\"\s]+)", l):
+            build_id = m.group(1).rstrip(";")
+            break
     mip_bias = next((l.split("LARP_MIP_BIAS:", 1)[1].strip() for l in lines if "LARP_MIP_BIAS:" in l), "")
+    vkd3d_version = ""
+    radv_driver = ""
+    for l in lines:
+        if not vkd3d_version:
+            if m := re.search(r"vkd3d-proton\s*-\s*build:\s*([^\r\n]+?)\.?\s*$", l):
+                vkd3d_version = m.group(1).strip()
+        if not radv_driver:
+            if m := re.search(r"Found device:.*?\((radv\s+[^)]+)\)", l, re.IGNORECASE):
+                radv_driver = m.group(1).strip()
+        if vkd3d_version and radv_driver:
+            break
     return {
         "critical_errors": critical,
         "untranslated_shaders": untrans,
@@ -296,6 +429,8 @@ def parse_log_health(log_path: Path) -> dict:
         "fg_active": fg_active,
         "build_id": build_id,
         "mip_bias": mip_bias,
+        "vkd3d_version": vkd3d_version,
+        "radv_driver": radv_driver,
     }
 
 
@@ -330,8 +465,8 @@ def append_lab_run(root: Path, run_record: dict) -> Path:
 
 
 def update_status_fps(overall: dict, path_label: str) -> None:
-    """Record the latest run in the local progress file read by the
-    Claude Code status line ($XDG_STATE_HOME/vodka-linux-amd/milestones.json).
+    """Record the latest run in the local progress file
+    ($XDG_STATE_HOME/vodka-linux-amd/milestones.json).
     Best effort: never fails the benchmark."""
     state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
     path = state_home / "vodka-linux-amd" / "milestones.json"
@@ -385,6 +520,7 @@ def main() -> int:
         cap_dir = Path(tempfile.mkdtemp(prefix="vodka_cap_", dir="/tmp"))
         env["LARP_CAPTURE"] = "Z:" + str(cap_dir).replace("/", "\\")
         env["LARP_CAPTURE_FULLRES"] = "1"
+        env["LARP_CAPTURE_ON_DEMAND"] = "1"
 
     cmd = [str(run_sh), args.res, args.hdr, "--log", str(log_path)]
     if args.profile:
@@ -508,13 +644,17 @@ def main() -> int:
     static_sum = summarize_phase(static_lines)
     spin_sum = summarize_phase(spin_lines)
     health = parse_log_health(log_path)
-    hw = detect_hardware()
+    hw = detect_hardware(root=root, log_health=health)
+    git_meta = _detect_git_meta(root)
 
     # Combined performance summary across static + spin
     all_lines = static_lines + spin_lines
     overall = summarize_phase(all_lines)
     report = {
         "preset": args.preset,
+        "repo_url": git_meta["repo_url"],
+        "git_commit": git_meta["git_commit"],
+        "git_branch": git_meta["git_branch"],
         "res": args.res,
         "hdr": args.hdr,
         "upscaler": args.upscaler,
@@ -539,6 +679,9 @@ def main() -> int:
             "ended_at": ended_at,
             "preset": args.preset,
             "layer_version": health["build_id"],
+            "repo_url": git_meta["repo_url"],
+            "git_commit": git_meta["git_commit"],
+            "git_branch": git_meta["git_branch"],
             "hardware": hw,
             "settings_summary": {
                 "console": "series-x",

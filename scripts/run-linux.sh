@@ -93,7 +93,9 @@ mkdir -p "$WINEPREFIX"
 
 # Linux + AMD RADV stack
 export AMD_VULKAN_ICD=RADV
-export RADV_PERFTEST="${RADV_PERFTEST:-rt}"
+if [[ -n "${RADV_PERFTEST:-}" ]]; then
+    export RADV_PERFTEST
+fi
 if [[ -n "${RADV_EXPERIMENTAL:-}" ]]; then
     export RADV_EXPERIMENTAL
 fi
@@ -119,7 +121,10 @@ if [[ -z "${LSFGVK_PROFILE:-}" ]]; then
 fi
 
 # Optional custom vkd3d-proton DLLs (e.g. VIctory-xmem's deps/vkd3d/build/libs)
-vkd3d_cfg="dxr11,pipeline_library_app_cache"
+vkd3d_cfg="pipeline_library_app_cache"
+if [[ "${LARP_VKD3D_HEAP_ROBUSTNESS:-0}" != "1" ]]; then
+    vkd3d_cfg="$vkd3d_cfg,no_default_heap_robustness"
+fi
 dll_overrides="dxgi=n,b;d3dcompiler_47=n,b;amdxc64=d;winemenubuilder.exe=d"
 if [[ -n "${VKD3D_DLL_DIR:-}" && -f "$VKD3D_DLL_DIR/d3d12/d3d12.dll" && -f "$VKD3D_DLL_DIR/d3d12core/d3d12core.dll" ]]; then
     export WINEDLLPATH="$VKD3D_DLL_DIR/d3d12:$VKD3D_DLL_DIR/d3d12core${WINEDLLPATH:+:$WINEDLLPATH}"
@@ -146,7 +151,19 @@ if [[ "$want_hdr" == "1" && -n "${WAYLAND_DISPLAY:-}" && -f "$wayland_drv" ]]; t
     export WINE_DISABLE_FULLSCREEN_HACK=1
     export WINE_MOVE_HACK=1
     export DXVK_HDR=1
-    export WAYLANDDRV_FORCE_HDR="${WAYLANDDRV_FORCE_HDR:-0}"
+    export WAYLANDDRV_FORCE_HDR="${WAYLANDDRV_FORCE_HDR:-1}"
+    if [[ -z "${WAYLANDDRV_PRIMARY_MONITOR:-}" ]]; then
+        xrandr_bin="$PROTON_DIR/files/bin/xrandr"
+        if [[ ! -x "$xrandr_bin" ]]; then
+            xrandr_bin="$(command -v xrandr || true)"
+        fi
+        if [[ -n "$xrandr_bin" && -x "$xrandr_bin" ]]; then
+            primary_mon="$("$xrandr_bin" 2>/dev/null | awk 'found == 0 && $2 == "connected" && $3 == "primary" { print $1; found = 1 }' || true)"
+            if [[ -n "$primary_mon" ]]; then
+                export WAYLANDDRV_PRIMARY_MONITOR="$primary_mon"
+            fi
+        fi
+    fi
     dll_overrides="$dll_overrides;winewayland.drv=b"
     if [[ -d "$hdr_layer_dir" ]]; then
         export VK_ADD_LAYER_PATH="$hdr_layer_dir${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
@@ -157,7 +174,7 @@ if [[ "$want_hdr" == "1" && -n "${WAYLAND_DISPLAY:-}" && -f "$wayland_drv" ]]; t
     fi
     export LARP_HDR=1
     export LARP_HDR_PAPER_WHITE="${LARP_HDR_PAPER_WHITE:-200}"
-    display_desc="wayland (HDR10, paper_white=${LARP_HDR_PAPER_WHITE} nits)"
+    display_desc="wayland (HDR10, primary=${WAYLANDDRV_PRIMARY_MONITOR:-auto}, paper_white=${LARP_HDR_PAPER_WHITE} nits)"
 else
     export LARP_HDR=0
 fi
@@ -212,19 +229,17 @@ export LARP_WEATHER_FIX="${LARP_WEATHER_FIX:-1}"
 export LARP_NO_LIVE_QUADS="${LARP_NO_LIVE_QUADS:-0}"
 export LARP_DEFER_LISTS="${LARP_DEFER_LISTS:-1}"
 export LARP_FAST_HEAP_TABLES="${LARP_FAST_HEAP_TABLES:-1}"
-export LARP_PIPELINE_HOLD="${LARP_PIPELINE_HOLD:-drawn}"
 export LARP_KEEP_DRAWN_PIPELINES="${LARP_KEEP_DRAWN_PIPELINES:-1}"
-export LARP_KEEP_GRAPHICS_PIPELINES="${LARP_KEEP_GRAPHICS_PIPELINES:-1}"
-export LARP_KEEP_WORLD_LOAD="${LARP_KEEP_WORLD_LOAD:-1}"
-export LARP_QUAD_PREWARM="${LARP_QUAD_PREWARM:-1}"
+export LARP_SKIP_INTRO="${LARP_SKIP_INTRO:-boot}"
+export LARP_ALIAS_SHARE="${LARP_ALIAS_SHARE:-1}"
+export LARP_TEX_BLOCK_MB="${LARP_TEX_BLOCK_MB:-32}"
+export LARP_KEPT_MIPS_MB="${LARP_KEPT_MIPS_MB:-256}"
 export LARP_DRIVER_CACHE_TRIM="${LARP_DRIVER_CACHE_TRIM:-0}"
 export LARP_OPT_RELEASE_HELD="${LARP_OPT_RELEASE_HELD:-1}"
 export LARP_GUARD_HOT="${LARP_GUARD_HOT:-40}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-10}"
-export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-128}"
 export LARP_PIPELINE_WORKERS="${LARP_PIPELINE_WORKERS:-12}"
 export LARP_IN_WORLD_PIPELINE_WORKERS="${LARP_IN_WORLD_PIPELINE_WORKERS:-3}"
-export LARP_PIPELINE_BACKGROUND_THREADS="${LARP_PIPELINE_BACKGROUND_THREADS:-6}"
 
 # Auto-detect dedicated VRAM headroom so VODKA trims caches before spilling into shared RAM
 card_budget_mb="${LARP_CARD_BUDGET_MB:-}"
@@ -235,7 +250,7 @@ if [[ -z "$card_budget_mb" ]]; then
             if [[ "$vram_bytes" =~ ^[0-9]+$ ]] && (( vram_bytes > 0 )); then
                 vram_mb=$((vram_bytes / 1048576))
                 if (( vram_mb >= 12288 )); then
-                    card_budget_mb=$((vram_mb - 2560))
+                    card_budget_mb=$((vram_mb - 3072))
                 fi
                 break
             fi
@@ -252,11 +267,11 @@ if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
     cpu_gov="$(</sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
 fi
 launch_prefix=()
-if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1; then
-    launch_prefix+=(gamemoderun)
-fi
 if [[ "${LARP_IONICE:-1}" != "0" ]] && command -v ionice >/dev/null 2>&1; then
     launch_prefix+=(ionice -c 2 -n 0)
+fi
+if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1; then
+    launch_prefix+=(gamemoderun)
 fi
 
 echo "==> Launching VODKA Linux+AMD ($LARP_RESOLUTION)"
@@ -269,6 +284,9 @@ echo "    Card budget: ${card_budget_mb:-auto} MB | Async compute: $LARP_ASYNC_C
 echo "    OS Stack:    prefix='${launch_prefix[*]:-none}' | CPU governor=${cpu_gov:-unknown}"
 if [[ "$cpu_gov" == "powersave" ]]; then
     echo "    Tip: CPU governor is 'powersave'; add your user to the 'gamemode' group for max 1%/0.1% lows."
+fi
+if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1 && [[ ! -e /usr/lib32/libgamemodeauto.so.0 ]]; then
+    echo "    Tip: install 'lib32-gamemode' to silence 32-bit Wine LD_PRELOAD warnings."
 fi
 echo "    Log:         $log_file"
 

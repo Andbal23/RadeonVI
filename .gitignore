@@ -39,3 +39,4 @@ node_modules/
 linux.env
 
 /local/
+__pycache__/

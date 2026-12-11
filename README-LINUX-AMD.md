@@ -1,7 +1,8 @@
 # VODKA Linux + AMD (RDNA 2 / RDNA 3) Edition
 
+> **Repository:** [`https://github.com/Andbal23/vodka`](https://github.com/Andbal23/vodka) — Linux + AMD fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`), licensed under **GPL-3.0-or-later**.  
 > **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).**  
-> Delivers **Xbox Series X** visual parity, **0 critical GPU/shader errors**, native **10-bit HDR10** output, **FSR 3.1.6** upscaling & frame generation, a native **GTK4 + Libadwaita desktop launcher** with **PortWatch Labs** integration, and automated hands-free `/dev/uinput` 360° benchmarking.
+> Delivers **Xbox Series X** visual parity, **0 critical GPU/shader errors**, native **10-bit HDR10** output, **FSR 3.1.6** upscaling & frame generation, a native **GTK4 + Libadwaita desktop launcher** with **PortWatch Labs** integration ([`playability.minixs.dev`](https://playability.minixs.dev) & [`4lwayz/portwatch-vi`](https://github.com/4lwayz/portwatch-vi)), and automated hands-free `/dev/uinput` 360° benchmarking.
 
 ---
 
@@ -97,13 +98,16 @@ Install an application menu shortcut (`~/.local/share/applications/vodka-linux-a
 The launcher provides 4 tabs:
 - **Play & Status:** Hardware/VRAM/Wayland status banner, 1-click **Play 4K HDR10 / 4K SDR / 1440p HDR10 / 360° Auto-Bench**, **Verify Log Health**, **Backup Saves**, and live log tailing.
 - **Graphics & Tuning:** Synced `settings.ini` editor (FPS cap, FSR 3.1.6 / XeSS, mode, sharpening, FG 2x) + Linux/AMD switches (HDR10, Paper White nits, `LARP_PERF_OVERLAY`, `LARP_MIP_BIAS`, `LARP_ASYNC_COMPUTE`, `LARP_RT_FAST_TRACE`, `LARP_OPT_RELEASE_HELD`).
-- **PortWatch Labs:** 1-click **PortWatch Lab RT** & **4K HDR10 FG** runs, `lab_runs.json` history (Avg / 1% Low / 0.1% Low / Spin / Stability), **Export Sanitized Lab Bundle (.zip)** (scrubs `/home/<user>`, emails, IPs), **Copy PortWatch Markdown**, and optional **Custom Labs Endpoint Upload**.
+- **PortWatch Labs:** 1-click **PortWatch Lab RT** & **4K HDR10 FG** runs, `lab_runs.json` history (Avg / 1% Low / 0.1% Low / Spin / Stability), **Export Sanitized Lab Bundle (.zip)** (scrubs `/home/<user>`, mounts, Wine drives, local usernames/hostnames, emails, IPs, and ANSI codes), **Copy PortWatch Markdown**, optional **Custom Labs Endpoint Upload**, and quick links to [`playability.minixs.dev`](https://playability.minixs.dev) & [`4lwayz/portwatch-vi`](https://github.com/4lwayz/portwatch-vi).
 - **Paths & Build:** Edit `linux.env`, rebuild `vodka.exe`, and install the desktop entry.
 
 ### 4. CLI Usage & Automated Benchmarking
 ```bash
 # Play 4K HDR10 (default)
 ./scripts/run-linux.sh --4k --hdr
+
+# Play 4K HDR10 with MangoHud overlay (config/mangohud.conf)
+./scripts/run-linux.sh --4k --hdr --hud
 
 # Play 1440p SDR
 ./scripts/run-linux.sh --1440p --sdr
@@ -113,6 +117,9 @@ The launcher provides 4 tabs:
 
 # Automated hands-free 360° spin benchmark (with live FPS/1%/0.1% overlay)
 python3 scripts/auto-bench.py --preset portwatch-rt --hdr
+
+# Multi-run A/B benchmark harness (mean ± sd + noise test, opt-out of lab_runs.json)
+python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
 ```
 
 ### In-Game Hotkeys
@@ -126,3 +133,20 @@ python3 scripts/auto-bench.py --preset portwatch-rt --hdr
 - **First launch takes several minutes:** Initial shader translation + pipeline compilation builds `~/.cache/vodka-linux-amd/{shaders,pipelines}`. Subsequent launches start in ~12 seconds.
 - **No HDR10 option:** Ensure you are running inside a Wayland session (`WAYLAND_DISPLAY` set) with HDR enabled in GNOME/KDE Display Settings and `GE-Proton 11+` (`winewayland.drv` + `hdr-colorspace`).
 - **Never set `RADV_DEBUG=nosmemmitigation`:** VODKA uses `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` reserved buffers; disabling RADV's null-PRT SMEM mitigation will trigger `0x887A0005` GPU resets.
+
+---
+
+## License & Credits
+
+This fork ([`Andbal23/vodka`](https://github.com/Andbal23/vodka)) is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
+
+- **GPLv3 §5(a) modification notice:** This Linux + AMD edition modifies upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`, modified 2026) with dual-heap (`1M`/`2M`) replacement HLSL compilation, RDNA 2 native float lowering and RADV-safe shader optimization, native Wayland HDR10 and PQ-tonemapped capture, Linux cross-compilation and launch scripts, a GTK4 + Libadwaita launcher with sanitized PortWatch Labs bundle export, and automated `/dev/uinput` benchmarking.
+- **GPLv3 §6 corresponding source:** Any binary distribution of this fork must be accompanied by equivalent access to the complete corresponding source code for that exact build, including build scripts, replacement HLSL sources, and launcher sources.
+- **No game files:** This repository contains no original game files, executables, assets, saves, or proprietary SDK binaries.
+
+### Upstream & Reference Credits
+
+- **VODKA ([`skuza-oss/vodka`](https://github.com/skuza-oss/vodka), GPL-3.0-or-later):** Base compatibility layer, replacement HLSLs, `sendprep`, `heapfeed`, `warm-manifest-v1.bin`, `F10` overlay, and XeSS/FSR/DLSS integration.
+- **VIctory-xmem ([`lobomfz/VIctory-xmem`](https://github.com/lobomfz/VIctory-xmem), GPL-3.0):** RDNA native float lowering (`max_min`, `med3`, `fract`, `trig_turns`), `nir_normalize_sin_cos` RADV insight, `memory_allocator_skip_image_heap_clear`, and `radv_disable_dcc_stores=true`.
+- **LarpCity ([`larpcity/larp`](https://github.com/larpcity/larp), GPL-3.0-or-later) & [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd):** 2M descriptor heap layout (`heap-2097152`), Linux Proton/RADV tuning, and `LARP_FSR_VERSION` / `LARP_FSR_FG_VERSION` naming.
+- **Broader `larp` / `VIctory` ecosystem:** See [README.md](README.md#license-and-credits) for full upstream acknowledgements (`Marvisak/VIctory`, `ivall/xcl`, `Darner`, `CNF-larp-GTA-6`, `gamingwithhomie/larp`, `outcome/VI-Ultrawide`, `OceanDrive`, `Gimzzy`, `DropItLikeItsHot`, `MiniXS`, `Boxon`).

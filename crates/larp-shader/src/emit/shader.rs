@@ -857,6 +857,7 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let fast_fp = super::shader_opt() & super::FAST_FP != 0;
         self.m.set_fast_fp(fast_fp);
+        self.m.set_fast_f16(fast_fp || (super::shader_opt() & super::FAST_F16 != 0));
         let strict_outputs: Vec<u32> = self
             .outputs
             .iter()
