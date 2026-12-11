@@ -504,6 +504,8 @@ def main() -> int:
     kbd = UInputDevice("VODKA AutoBench Keyboard", 0x1234, 0x5678, [KEY_ESC, KEY_ENTER, KEY_F9, KEY_F10], [])
 
     env = os.environ.copy()
+    # World entry and frame statistics are reported at info level.
+    env.setdefault("LARP_LOG", "info")
     env["LARP_FRAME_RATE"] = str(args.fps_cap)
     env["LARP_UPSCALER"] = args.upscaler
     env["LARP_UPSCALER_SCALE"] = scale_for_mode(args.mode)

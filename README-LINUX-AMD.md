@@ -131,6 +131,7 @@ python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
 ## Troubleshooting
 
 - **First launch takes several minutes:** Initial shader translation + pipeline compilation builds `~/.cache/vodka-linux-amd/{shaders,pipelines}`. Subsequent launches start in ~12 seconds.
+- **Black screen before the main menu:** Keep `LARP_SKIP_INTRO=off` (the default). Skipping the boot movies can leave the title waiting before the menu opens.
 - **No HDR10 option:** Ensure you are running inside a Wayland session (`WAYLAND_DISPLAY` set) with HDR enabled in GNOME/KDE Display Settings and `GE-Proton 11+` (`winewayland.drv` + `hdr-colorspace`).
 - **Never set `RADV_DEBUG=nosmemmitigation`:** VODKA uses `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` reserved buffers; disabling RADV's null-PRT SMEM mitigation will trigger `0x887A0005` GPU resets.
 
