@@ -13,6 +13,7 @@ done
 
 res_mode="4k"
 hdr_flag=""
+hud_flag="${VODKA_HUD:-}"
 log_file="/tmp/vodka_amd_play.log"
 extra_args=()
 while [[ $# -gt 0 ]]; do
@@ -22,6 +23,7 @@ while [[ $# -gt 0 ]]; do
         --hdr) hdr_flag="1"; shift ;;
         --sdr) hdr_flag="0"; shift ;;
         --card-times) export LARP_CARD_TIMES=1; shift ;;
+        --hud) hud_flag="1"; shift ;;
         --log) log_file="${2:?--log requires a path}"; shift 2 ;;
         *) extra_args+=("$1"); shift ;;
     esac
@@ -161,6 +163,16 @@ else
 fi
 
 export VKD3D_CONFIG="${VKD3D_CONFIG:-$vkd3d_cfg}"
+
+# Optional MangoHud overlay (Vulkan layer): FPS, 1%/0.1% lows, frame times, GPU stats.
+if [[ "$hud_flag" == "1" ]]; then
+    if [[ -f /usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json || -n "$(command -v mangohud)" ]]; then
+        export MANGOHUD=1
+        export MANGOHUD_CONFIGFILE="${MANGOHUD_CONFIGFILE:-$root/config/mangohud.conf}"
+    else
+        echo "warning: --hud requested but MangoHud is not installed" >&2
+    fi
+fi
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-$dll_overrides}"
 
 # Runtime data, cache, and upscaler/FG paths

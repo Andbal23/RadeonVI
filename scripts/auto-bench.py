@@ -329,6 +329,29 @@ def append_lab_run(root: Path, run_record: dict) -> Path:
     return lab_path
 
 
+def update_status_fps(overall: dict, path_label: str) -> None:
+    """Record the latest run in the local progress file read by the
+    Claude Code status line ($XDG_STATE_HOME/vodka-linux-amd/milestones.json).
+    Best effort: never fails the benchmark."""
+    state_home = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state")
+    path = state_home / "vodka-linux-amd" / "milestones.json"
+    try:
+        state = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        fps = state.setdefault("fps", {})
+
+        def fmt(v):
+            return None if v is None else f"{v:.1f}"
+
+        fps["latest"] = fmt(overall.get("avg_fps"))
+        fps["latest_low1"] = fmt(overall.get("p1_low_fps"))
+        fps["latest_low01"] = fmt(overall.get("p01_low_fps"))
+        fps["latest_path"] = path_label
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except (OSError, ValueError) as e:
+        print(f"warning: could not update status file {path}: {e}", file=sys.stderr)
+
+
 def main() -> int:
     args = parse_args()
     root = Path(__file__).resolve().parent.parent
@@ -551,8 +574,14 @@ def main() -> int:
             },
             "log_path": str(log_path),
         }
-        lab_path = append_lab_run(root, lab_record)
-        print(f"==> Saved Lab Run {run_id} to {lab_path}")
+        update_status_fps(overall, os.environ.get("VODKA_BACKEND", "wine+vkd3d"))
+        # Experiment harnesses set VODKA_LAB_RECORD=0 so A/B runs do not push the
+        # user's real PortWatch runs out of the 50-entry history.
+        if os.environ.get("VODKA_LAB_RECORD", "1") != "0":
+            lab_path = append_lab_run(root, lab_record)
+            print(f"==> Saved Lab Run {run_id} to {lab_path}")
+        else:
+            print(f"==> Lab run {run_id} not recorded (VODKA_LAB_RECORD=0)")
 
     print("==> Auto-Bench Report:")
     print(json.dumps(report, indent=2))
