@@ -6,9 +6,9 @@ ranked on avg FPS, 1% low, 0.1% low, stability, 4K visual parity). Quality-prese
 
 ## State at handoff
 
-The "Wave 2" commit is **built and compiles with 0 warnings** (`scripts/build-linux.sh`, 107/107 1M + 2M DXILs).
+The "Wave 2" commit (`749bbbd`) is **built with 0 warnings** (`scripts/build-linux.sh`, 107/107 1M + 2M DXILs), **passes all 32 unit tests under Proton Wine**, and is pushed to `https://github.com/Andbal23/vodka` (default branch `feat/linux-amd-perf`, branding **RadeonVI** in `README.md`, `.github/FUNDING.yml`, `.github/assets/banner.svg`).
 It has **NOT been run in-game yet** and has **NO A/B benchmark** against the baseline.
-Treat everything below as "implemented, unverified".
+Treat runtime gains as "implemented & unit-tested, unverified in-world".
 
 Baseline to beat (`ab-bench.py` label `base-pw`, 3 runs, RX 6800 XT 16 GB, Mesa 26.3, GE-Proton):
 avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB GTT spill.
@@ -34,11 +34,11 @@ avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB 
 
 ## Next steps, in order
 
-1. **Unit tests** (Wine runner, `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUNNER=<GE-Proton>/files/bin/wine`):
-   - `larp-shader` `fast_f16` + `half_sum`: **PASS (2/2)**.
-   - `larp-gpu` (`barriers`, `capture`, `cardmem`, `heapfeed`, `rt`): the test exe **exits 53 with no output for every filter**, so it does not start at all under Wine (missing DLL or prefix, not a test failure). Find out why (`WINEDEBUG=+loaddll`, run inside the game's Wine prefix the way `mip_bias` tests ran before), then run them.
-   - `larp` `intro::tests`: not run yet.
-2. **Smoke test in game** (`scripts/run-linux.sh`, 2-3 min in world). Check the log with `scripts/verify-log.sh`: no `0x887A0005`, no device lost, `HDR10` swap chain active, `heapfeed` reports direct ReBAR flushes, drawn pipelines kept.
+1. **Unit tests — DONE (32/32 PASS under Proton Wine)** *(requires `LD_LIBRARY_PATH` + `WINEPATH` pointing at GE-Proton's `lib/vkd3d/x86_64-windows`, `lib/wine/vkd3d-proton/x86_64-windows`, `lib/wine/dxvk/x86_64-windows` + `WINEDEBUG=-all`)*:
+   - `larp-shader` (`fast_f16`, `half_sum`): **PASS (2/2)**.
+   - `larp-gpu` (`barriers::copy_source_layout_tests`, `capture::tests`, `cardmem::tests`, `heapfeed::tests`, `rt::build_batch_tests`, `rt::compaction_tests`): **PASS (27/27, 1 ignored manual bench)**.
+   - `vodka` (`apps/larp` `intro::tests`): **PASS (3/3)**.
+2. **Smoke test in game** (run **1x `portwatch-rt` headless capture or `auto-bench.py --runs 1 --profile`** OR `./scripts/run-linux.sh`, warn user BEFORE touching screen!). Check the log with `scripts/verify-log.sh`: no `0x887A0005`, no device lost, `HDR10` swap chain active (`hdr_active=true`), `gamemode` clean, `heapfeed` reports direct ReBAR flushes, `LARP_MIP_BIAS` active, `0` untranslated shaders, drawn pipelines saved (`drawn-pipelines.txt`).
    If it crashes or renders wrong, bisect with the toggles in the table (fastest first: `LARP_FED_REBAR=0`, `LARP_INLINE_COPIES=0`, `LARP_SHADER_OPT=15615`, then revert the RayQuery shader commit hunk).
 3. **4K screenshot parity** vs baseline captures (RT shadows/GI, water foam, DoF, foliage, character faces).
 4. **A/B**: tell the user first not to touch mouse/keyboard, then
