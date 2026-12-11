@@ -235,6 +235,18 @@ if [[ -n "$card_budget_mb" && "$card_budget_mb" != "0" ]]; then
     budget_args=(--card-budget "$card_budget_mb")
 fi
 
+cpu_gov=""
+if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
+    cpu_gov="$(</sys/devices/system/cpu/cpu0/cpufreq/scaling_governor)"
+fi
+launch_prefix=()
+if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1; then
+    launch_prefix+=(gamemoderun)
+fi
+if [[ "${LARP_IONICE:-1}" != "0" ]] && command -v ionice >/dev/null 2>&1; then
+    launch_prefix+=(ionice -c 2 -n 0)
+fi
+
 echo "==> Launching VODKA Linux+AMD ($LARP_RESOLUTION)"
 echo "    Exe:         $vodka_exe"
 echo "    Wine:        $wine_bin"
@@ -242,7 +254,11 @@ echo "    Display:     $display_desc"
 echo "    Mesa ICD:    ${VK_DRIVER_FILES:-system} (RADV_DEBUG=${RADV_DEBUG:-default})"
 echo "    vkd3d:       ${VKD3D_DLL_DIR:-proton-builtin} ($VKD3D_CONFIG)"
 echo "    Card budget: ${card_budget_mb:-auto} MB | Async compute: $LARP_ASYNC_COMPUTE | Mip bias: $LARP_MIP_BIAS | RT fast trace: $LARP_RT_FAST_TRACE"
+echo "    OS Stack:    prefix='${launch_prefix[*]:-none}' | CPU governor=${cpu_gov:-unknown}"
+if [[ "$cpu_gov" == "powersave" ]]; then
+    echo "    Tip: CPU governor is 'powersave'; add your user to the 'gamemode' group for max 1%/0.1% lows."
+fi
 echo "    Log:         $log_file"
 
 : > "$log_file"
-exec "$wine_bin" "$vodka_exe" run "$game_win" --execute --console series-x "${budget_args[@]}" "${extra_args[@]}" >"$log_file" 2>&1
+exec "${launch_prefix[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console series-x "${budget_args[@]}" "${extra_args[@]}" >"$log_file" 2>&1

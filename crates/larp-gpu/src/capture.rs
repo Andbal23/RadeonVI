@@ -423,18 +423,64 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Converts a 10-bit ST.2084 PQ sample `[0.0, 1.0]` to an 8-bit tonemapped sRGB byte.
+#[inline]
+fn pq_to_srgb_u8(v: f32) -> u8 {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = (2523.0 / 4096.0) * 128.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = (2413.0 / 4096.0) * 32.0;
+    const C3: f32 = (2392.0 / 4096.0) * 32.0;
+    let vp = v.clamp(0.0, 1.0).powf(1.0 / M2);
+    let num = (vp - C1).max(0.0);
+    let den = (C2 - C3 * vp).max(1e-6);
+    let nits = (num / den).powf(1.0 / M1) * 10000.0;
+    let lin = (nits / 200.0).max(0.0);
+    let mapped = lin / (1.0 + lin * 0.5);
+    (mapped.clamp(0.0, 1.0).powf(1.0 / 2.2) * 255.0 + 0.5) as u8
+}
+
+/// Saves a frame read back by [`read_back`] (8-bit color and HDR10 `R10G10B10A2_UNORM`).
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
+    if f.Format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: the copy finished (every submission is waited for); the
+        // mapping spans the footprint's rows.
+        unsafe {
+            if buffer.Map(0, None, Some(&mut data)).is_err() {
+                return;
+            }
+            let w = f.Width as usize;
+            let h = f.Height as usize;
+            let pitch = f.RowPitch as usize;
+            let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * h);
+            let mut rgba = vec![0u8; w * h * 4];
+            for y in 0..h {
+                let src = &rows[y * pitch..y * pitch + w * 4];
+                let dst = &mut rgba[y * w * 4..(y + 1) * w * 4];
+                for x in 0..w {
+                    let px = u32::from_le_bytes([src[x * 4], src[x * 4 + 1], src[x * 4 + 2], src[x * 4 + 3]]);
+                    dst[x * 4] = pq_to_srgb_u8((px & 0x3FF) as f32 / 1023.0);
+                    dst[x * 4 + 1] = pq_to_srgb_u8(((px >> 10) & 0x3FF) as f32 / 1023.0);
+                    dst[x * 4 + 2] = pq_to_srgb_u8(((px >> 20) & 0x3FF) as f32 / 1023.0);
+                    dst[x * 4 + 3] = 255;
+                }
+            }
+            buffer.Unmap(0, None);
+            save(frame, f.Width, f.Height, w * 4, false, &rgba);
+        }
+        return;
+    }
     let bgra = match f.Format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
         DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
         other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
+            tracing::warn!(format = other.0, "capture: picture not saved; unsupported colour format");
             return;
         }
     };

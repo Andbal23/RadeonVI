@@ -337,9 +337,6 @@ const RETIRED_ALL: &[&str] = &[
     "89a622617919c92a.mesh",
     "a6a6702e5c2a8ba9.mesh",
     "b7a81f5b96f4ca93.mesh",
-    // Orphaned foliage pixel replacements (paired with the retired mesh shaders above).
-    "64ea0f3428db6a24.pixel",
-    "6539386abadf88c7.pixel",
     // Ped pre-skinning & hair visibility shaders: distort character faces/hair vs
     // the bit-exact translated shaders; keep retired on AMD too.
     "2d0cace65bc05bb2.pixel",
@@ -349,11 +346,15 @@ const RETIRED_ALL: &[&str] = &[
 
 /// Graphics-stage replacements retired solely due to NVIDIA's #2811 USER_ZERO
 /// cbuffer quirk. On AMD RADV (`LARP_AMD_GRAPHICS_REPLACE`, default on) these
-/// compile and run cleanly with the 2M-heap layout.
+/// compile and run cleanly with the 2M-heap layout. Includes foliage G-buffer
+/// pixel replacements (`64ea0f34`, `6539386a`) whose ISG1 matches the translated
+/// mesh shaders 1:1 with native `discard` / `IsHelperLane()` / `ddx_coarse`.
 const RETIRED_NVIDIA_ONLY: &[&str] = &[
     "43e24028d4a1faef.pixel",
     "43fc2af1f70920f1.pixel",
     "456f02b52910aabc.pixel",
+    "64ea0f3428db6a24.pixel",
+    "6539386abadf88c7.pixel",
     "e732a8b4bea4c0dd.vertex",
     "1d7b30217b395cd8.vertex",
     "23f70fe3863757dc.vertex",

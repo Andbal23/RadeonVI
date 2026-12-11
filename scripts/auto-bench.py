@@ -19,10 +19,12 @@ import fcntl
 import json
 import os
 import re
+import shutil
 import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -128,6 +130,7 @@ def parse_args() -> argparse.Namespace:
     hdr.add_argument("--sdr", dest="hdr", action="store_const", const="--sdr")
     p.add_argument("--profile", action="store_true", help="Enable LARP_CARD_TIMES=1 GPU breakdown")
     p.add_argument("--no-overlay", action="store_true", help="Hide the live on-screen FPS/1%%/0.1%% overlay")
+    p.add_argument("--capture-screenshots", action="store_true", help="Capture full-res 4K screenshots via LARP_CAPTURE during static & spin")
     p.add_argument("--fps-cap", type=int, default=60, help="Frame-rate cap (default: 60)")
     p.add_argument("--upscaler", default=None, choices=["off", "fsr", "xess", "dlss"])
     p.add_argument("--mode", default=None, choices=["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"])
@@ -157,6 +160,8 @@ def parse_args() -> argparse.Namespace:
         args.mode = preset_defaults[3]
     if args.fg is None:
         args.fg = preset_defaults[4]
+    if args.preset == "portwatch-rt":
+        args.capture_screenshots = True
     return args
 
 
@@ -294,7 +299,7 @@ def parse_log_health(log_path: Path) -> dict:
     }
 
 
-def append_lab_run(root: Path, run_record: dict) -> Path:
+def resolve_data_dir(root: Path) -> Path:
     data_dir = Path(os.environ.get("LARP_DATA_LINUX", Path.home() / ".local" / "share" / "vodka-linux-amd" / "data"))
     env_file = root / "linux.env"
     if "LARP_DATA_LINUX" not in os.environ and env_file.exists():
@@ -304,6 +309,11 @@ def append_lab_run(root: Path, run_record: dict) -> Path:
                 val = s.split("=", 1)[1].strip().strip('"').strip("'")
                 data_dir = Path(os.path.expandvars(os.path.expanduser(val)))
                 break
+    return data_dir
+
+
+def append_lab_run(root: Path, run_record: dict) -> Path:
+    data_dir = resolve_data_dir(root)
     data_dir.mkdir(parents=True, exist_ok=True)
     lab_path = data_dir / "lab_runs.json"
     runs: list[dict] = []
@@ -347,6 +357,12 @@ def main() -> int:
     if args.preset == "portwatch-rt":
         env["LARP_D3D12_DRED"] = "0"
 
+    cap_dir: Path | None = None
+    if args.capture_screenshots:
+        cap_dir = Path(tempfile.mkdtemp(prefix="vodka_cap_", dir="/tmp"))
+        env["LARP_CAPTURE"] = "Z:" + str(cap_dir).replace("/", "\\")
+        env["LARP_CAPTURE_FULLRES"] = "1"
+
     cmd = [str(run_sh), args.res, args.hdr, "--log", str(log_path)]
     if args.profile:
         cmd.append("--card-times")
@@ -366,6 +382,8 @@ def main() -> int:
     phase_start = time.monotonic()
     start = phase_start
     exit_code = 0
+    static_cap_done = False
+    spin_cap_done = False
 
     try:
         while True:
@@ -412,14 +430,23 @@ def main() -> int:
             if phase == "boot" and now - last_status >= 15.0:
                 print(f"[{now - start:6.1f}s] Waiting (pipelines_ready={pipelines_ready}, in_world={in_world})...")
                 last_status = now
-            elif phase == "static" and now - phase_start >= args.settle_secs:
-                phase = "spin"
-                phase_start = now
-                print(f"[{now - start:6.1f}s] Starting {args.spin_secs}s 360° camera-spin phase (ABS_RX=22000)...")
-                for step in (6000, 14000, 22000):
-                    pad.set_abs(ABS_RX, step)
-                    time.sleep(0.05)
+            elif phase == "static":
+                if cap_dir and not static_cap_done and now - phase_start >= args.settle_secs / 2.0:
+                    (cap_dir / "now").touch()
+                    static_cap_done = True
+                    print(f"[{now - start:6.1f}s] Triggered static 4K screenshot capture...")
+                if now - phase_start >= args.settle_secs:
+                    phase = "spin"
+                    phase_start = now
+                    print(f"[{now - start:6.1f}s] Starting {args.spin_secs}s 360° camera-spin phase (ABS_RX=22000)...")
+                    for step in (6000, 14000, 22000):
+                        pad.set_abs(ABS_RX, step)
+                        time.sleep(0.05)
             elif phase == "spin":
+                if cap_dir and not spin_cap_done and now - phase_start >= args.spin_secs / 2.0:
+                    (cap_dir / "now").touch()
+                    spin_cap_done = True
+                    print(f"[{now - start:6.1f}s] Triggered camera-spin 4K screenshot capture...")
                 if now - phase_start >= args.spin_secs:
                     pad.set_abs(ABS_RX, 0)
                     print(f"[{now - start:6.1f}s] Camera-spin complete.")
@@ -442,6 +469,19 @@ def main() -> int:
         kbd.close()
 
     ended_at = int(time.time())
+    run_id = f"lab-{ended_at}-{uuid.uuid4().hex[:6]}"
+    saved_shots: list[str] = []
+    if cap_dir and cap_dir.exists():
+        pngs = sorted(cap_dir.glob("frame-*.png"))
+        if pngs:
+            shot_dir = resolve_data_dir(root) / "screenshots" / run_id
+            shot_dir.mkdir(parents=True, exist_ok=True)
+            for p in pngs:
+                dst = shot_dir / p.name
+                shutil.copy2(p, dst)
+                saved_shots.append(str(dst))
+        shutil.rmtree(cap_dir, ignore_errors=True)
+
     static_sum = summarize_phase(static_lines)
     spin_sum = summarize_phase(spin_lines)
     health = parse_log_health(log_path)
@@ -460,6 +500,7 @@ def main() -> int:
         "fps_cap": args.fps_cap,
         "overlay": not args.no_overlay,
         "in_world": in_world,
+        "screenshots": saved_shots,
         "hardware": hw,
         "health": health,
         "overall": overall,
@@ -469,7 +510,6 @@ def main() -> int:
     Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     if in_world:
-        run_id = f"lab-{ended_at}-{uuid.uuid4().hex[:6]}"
         lab_record = {
             "id": run_id,
             "started_at": started_at,
@@ -504,6 +544,10 @@ def main() -> int:
                 "critical_errors": health["critical_errors"],
                 "untranslated_shaders": health["untranslated_shaders"],
                 "quad_mask_missing": health["quad_mask_missing"],
+            },
+            "attachments": {
+                "screenshots": saved_shots,
+                "has_4k_evidence": len(saved_shots) > 0,
             },
             "log_path": str(log_path),
         }

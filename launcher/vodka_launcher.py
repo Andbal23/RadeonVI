@@ -80,6 +80,10 @@ def export_sanitized_zip(run: dict, exports_dir: Path) -> Path:
         zf.writestr("report.md", format_markdown_report(clean_run))
         if scrubbed_log:
             zf.writestr("play.log", scrubbed_log)
+        for shot in run.get("attachments", {}).get("screenshots", []):
+            sp = Path(shot)
+            if sp.is_file():
+                zf.write(sp, arcname=f"screenshots/{sp.name}")
     return zip_path
 
 
@@ -174,9 +178,17 @@ def detect_hardware_summary() -> str:
     vodka_built = (REPO_ROOT / "target" / "x86_64-pc-windows-msvc" / "release" / "vodka.exe").exists() or (
         REPO_ROOT / "vodka.exe"
     ).exists()
+    gov = "unknown"
+    gov_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+    if gov_path.is_file():
+        try:
+            gov = gov_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    gov_note = f"{gov} (warn: add user to 'gamemode' group)" if gov == "powersave" else gov
     return (
         f"VRAM: {vram_mb} MiB  •  Display: Wayland ({wayland})  •  "
-        f"vodka.exe: {'Ready' if vodka_built else 'Not built'}"
+        f"CPU Gov: {gov_note}  •  vodka.exe: {'Ready' if vodka_built else 'Not built'}"
     )
 
 

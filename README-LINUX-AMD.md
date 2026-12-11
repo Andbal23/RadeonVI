@@ -11,7 +11,7 @@ Stock Windows-only layers either crash in AMD's shader compiler, disable graphic
 
 | Feature / Capability | `vodka-linux-amd` | Stock VODKA `v0.5.5` | `MiniXS v2.1.1` | `LarpCity` (AMD) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Native Linux Build + `dxc` Dual-Heap (`1M` + `2M`)** | **Yes (102 AMD shaders)** | Windows-only | Windows-only | Partial |
+| **Native Linux Build + `dxc` Dual-Heap (`1M` + `2M`)** | **Yes (104 AMD shaders)** | Windows-only | Windows-only | Partial |
 | **RDNA 2 Native Float Lowering (`host_amd`, 5-bit `FMax/FMin/med3/fract`)** | **Yes** | Partial | Yes | Partial |
 | **Wave64 Partial-Wave FP16 `half_sum` (`waveActiveBallot`)** | **0 dropped shaders** | Drops 14–41 dispatches/frame | Yes | Drops |
 | **Quad-Mask Variant Fallback for Replaced Pixel Shaders** | **Exact Series X parity** | Drawn whole (warn) | Partial | Partial |
@@ -36,6 +36,7 @@ Measured hands-free via `scripts/auto-bench.py` (static baseline + 20 s 360° ca
 | **4K HDR10 FSR Balanced** (FG Off, `LARP_HEAP_GAP=4096`) | **HDR10** | **35.40 FPS** (max 39.3) | **34.88 FPS** | **22.03 FPS** | **19.08 FPS** (`52.4 ms` worst) | **0** |
 | **4K HDR10 FSR Performance** (FG Off) | **HDR10** | **36.20 FPS** (max 40.9) | **37.20 FPS** | **23.15 FPS** | **21.98 FPS** (`45.5 ms` worst) | **0** |
 | **1440p HDR10 FSR Quality** (FG Off) | **HDR10** | **37.45 FPS** (max 42.9) | **36.98 FPS** | **23.75 FPS** | **22.22 FPS** (`45.0 ms` worst) | **0** |
+| **4K SDR FSR Balanced** (FG Off, `--capture-screenshots`) | **SDR** | **38.27 FPS** (max 44.7) | **32.75 FPS** | **22.03 FPS** | **12.33 FPS** | **0** |
 | **4K HDR10 FSR Balanced + FSR 3.1.6 FG (2x)** | **HDR10** | **36.77 base** (~73.5 disp) | **30.00 base** (~60.0 disp) | **21.46 base** | **17.27 base** | **0** |
 | *Reference: MiniXS v2.1.1 (same PC, PortWatch RT)* | *SDR* | *32.41 avg overall* | *38.53 ms avg* | *—* | *1.0 min FPS* | *10 error lines* |
 
@@ -47,16 +48,17 @@ Measured hands-free via `scripts/auto-bench.py` (static baseline + 20 s 360° ca
    Ported partial-wave fp16 `half_sum()` using `waveActiveBallot` + `unaryBits.i32` (`firstbitlo`), fixing the two GTA VI compute shaders (`b22a16a178976e1b`, `a26a38d61f256901`) that previously dropped 14–41 dispatches per frame.
 2. **Exact Quad-Sample Masking for Replaced Pixel Shaders (`crates/larp-gpu/src/pipeline.rs`):**  
    Replaced G-buffer pixel shaders (`43e24028d4a1faef`, `43fc2af1f70920f1`) now compile translated quad-mask variants on demand whenever a draw uses a quad sample mask—restoring exact Series X alpha-dither/stipple foliage fades while keeping fast HLSL replacements for all unmasked draws.
-3. **102 AMD 2M-Heap Shader Replacements (`crates/larp-gpu/src/shader_replace.rs`):**  
-   Compiles dual `1M` and `2M` (`heap-2097152`, `-DLARP_RDNA_WAVE64=1`) DXIL packs via native Linux `dxc`, unlocks safe NVIDIA-retired graphics shaders on AMD, and keeps ped face/hair shaders (`f841ad74ec6e7367`, `5bd95fdec765c0d6`, `2d0cace65bc05bb2`) on bit-exact translation.
+3. **104 AMD 2M-Heap Shader Replacements (`crates/larp-gpu/src/shader_replace.rs`):**  
+   Compiles dual `1M` and `2M` (`heap-2097152`, `-DLARP_RDNA_WAVE64=1`) DXIL packs via native Linux `dxc`, unlocks safe NVIDIA-retired graphics shaders plus foliage G-buffer pixel shaders (`6539386abadf88c7`, `64ea0f3428db6a24` — visually verified at 4K) on AMD, and keeps ped face/hair shaders (`2d0cace65bc05bb2`, `f841ad74ec6e7367`, `5bd95fdec765c0d6`) on bit-exact translation.
 4. **Startup FSR / XeSS Negative Mip-Bias (`crates/larp-gpu/src/dlss.rs`, `mip_bias.rs`):**  
    Seeds `LARP_MIP_BIAS=auto-soft` from `settings.ini` before the game creates its startup samplers (`-0.788` at Balanced, `-0.585` at Quality), eliminating blurry upscaled textures.
-5. **RDNA 2 Frame-Pacing & Queue Tuning (`scripts/run-linux.sh`):**  
+5. **Linux OS Stack & RDNA 2 Frame-Pacing (`scripts/run-linux.sh`):**  
+   - Launches via `gamemoderun` + `ionice -c 2 -n 0` for maximum DirectStorage I/O & scheduler priority (tip: `sudo usermod -aG gamemode $USER` lets GameMode lift `powersave` CPU governors to `performance` for tighter 1% / 0.1% lows).
    - Disables `RADV_EXPERIMENTAL=transfer_queue` and sets `LARP_HEAP_GAP=4096` (cutting copy-queue stalls and boosting 4K static FPS by `+8%`).
    - Enables `LARP_OPT_RELEASE_HELD=1` (async D3D12 resource reaper), `LARP_KEEP_GRAPHICS_PIPELINES=1`, `LARP_KEEP_WORLD_LOAD=1`, `LARP_QUAD_PREWARM=1`, and auto-calculates `--card-budget` VRAM headroom (`vram_mb - 2560`).
    - Skips Windows-only NVIDIA `DXCache` `VirtualQuery` working-set walks on non-NVIDIA GPUs (`crates/larp-gpu/src/drivercache.rs`).
-6. **Native Wayland HDR10 & Fixed FSR 3.1.6 FG:**  
-   Launches directly via `winewayland.drv` + `VkLayer_GE_hdr_colorspace` + `DXVK_HDR=1` (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), and feeds true simulation `title.frame_ms` + `meters` fallback (`1.0`) into `fsrfg::Prepare` to eliminate FG disocclusion shimmer.
+6. **Native Wayland HDR10, HDR10 Screenshots & Fixed FSR 3.1.6 FG:**  
+   Launches directly via `winewayland.drv` + `VkLayer_GE_hdr_colorspace` + `DXVK_HDR=1` (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), includes ST.2084 PQ-tonemapped 4K HDR10 PNG capture in `crates/larp-gpu/src/capture.rs` (`--capture-screenshots`, `has_4k_evidence: true` in PortWatch Lab bundles), and feeds true simulation `title.frame_ms` + `meters` fallback (`1.0`) into `fsrfg::Prepare` to eliminate FG disocclusion shimmer.
 
 ---
 
