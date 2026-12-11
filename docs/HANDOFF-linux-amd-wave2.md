@@ -7,8 +7,9 @@ ranked on avg FPS, 1% low, 0.1% low, stability, 4K visual parity). Quality-prese
 ## State at handoff
 
 The "Wave 2" commit (`749bbbd`) is **built with 0 warnings** (`scripts/build-linux.sh`, 107/107 1M + 2M DXILs), **passes all 32 unit tests under Proton Wine**, and is pushed to `https://github.com/Andbal23/vodka` (default branch `feat/linux-amd-perf`, branding **RadeonVI** in `README.md`, `.github/FUNDING.yml`, `.github/assets/banner.svg`).
-It has **NOT been run in-game yet** and has **NO A/B benchmark** against the baseline.
-Treat runtime gains as "implemented & unit-tested, unverified in-world".
+Live smoke and A/B testing are recorded in [the Linux benchmark results](../README-LINUX-AMD.md#wave-2-ab-benchmark). The smoke completed in 4K HDR10 with zero critical errors, zero untranslated shaders, two full-size PNGs, a persisted `drawn-pipelines.txt`, and measured FSR GPU time. The captures cover the opening outdoor scene.
+
+Startup with `LARP_SKIP_INTRO=boot` can stall before the main menu. The Linux launcher now defaults to `off`, which was verified to reach the world. The benchmark sets an info log level by default so inherited `RUST_LOG=warn` still allows world-entry detection and frame timing.
 
 Baseline to beat (`ab-bench.py` label `base-pw`, 3 runs, RX 6800 XT 16 GB, Mesa 26.3, GE-Proton):
 avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB GTT spill.
@@ -28,7 +29,7 @@ avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB 
 | Async-compute correctness: 5 bugs behind the old `LARP_SUBRENDER_WORKERS=5` -> `0x887A0005` (mixed DIRECT/COMPUTE list pools, compute barrier enum offset +8 instead of +6, DIRECT `check` list on compute queue, `twin_out` draw on compute list, `copyback` kepts on compute) | `barriers.rs`, `list.rs`, `list/thin.rs`, `copyback/buffers.rs`, `host.rs` | async compute only activates with `LARP_SUBRENDER_WORKERS=5` (default stays 8) |
 | RT: scoped UAV barriers instead of global, pooled PostBuild buffers; FSR GPU time zone; stack arrays | `rt.rs`, `fsr.rs` | (revert files) |
 | `stage_lists` in-place fast path for owed tables | `draw.rs` | (revert file) |
-| Bink boot-movie skip (`flags & 0x8`, before world, first 8 opens) | `apps/larp/src/intro.rs`, `run-linux.sh` | `LARP_SKIP_INTRO=off` |
+| Optional Bink boot-movie skip (`flags & 0x8`, before world, first 8 opens) | `apps/larp/src/intro.rs`, `run-linux.sh` | `LARP_SKIP_INTRO=off` (Linux default) |
 | HDR: auto `WAYLANDDRV_PRIMARY_MONITOR`, `WAYLANDDRV_FORCE_HDR=1`; `ionice` before `gamemoderun`; `VKD3D_CONFIG += no_default_heap_robustness` | `run-linux.sh` | `LARP_VKD3D_HEAP_ROBUSTNESS=1` |
 | Lab bundle scrubbing, ANSI-safe log parsing, driver/kernel/repo metadata, credits | `launcher/vodka_launcher.py`, `scripts/auto-bench.py`, `README-LINUX-AMD.md` | n/a |
 

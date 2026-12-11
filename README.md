@@ -105,7 +105,7 @@ Detailed per-preset numbers live in [README-LINUX-AMD.md](README-LINUX-AMD.md). 
 | **4K HDR10 FSR Balanced** (`FG Off`) | **HDR10** | **35.4 FPS** | **34.9 FPS** | **0** | **0** |
 | **4K HDR10 FSR Balanced + FG 2x** (`FSR 3.1.6`) | **HDR10** | **~73.5 eff.** (`36.8 base`) | **~60.0 eff.** (`30.0 base`) | **0** | **0** |
 
-> **Current development status (`feat/linux-amd-perf`):** Wave 2 optimizations (async LUT HDR10 screenshot capture, direct ReBAR `GPU_UPLOAD` fed heap, unified single-`RayQuery` RT shaders, AMD `FAST_F16` lowering, drawn-PSO prewarm, VRAM trim, and 5 async-compute queue bugfixes) build cleanly with 0 warnings and pass all unit tests, and are currently undergoing live in-game A/B validation against the `base-pw` baseline (`36.0 avg`).
+**Wave 2 A/B result.** Three `portwatch-rt` runs on the RX 6800 XT averaged **38.29 FPS**, up **6.3%** from the `base-pw` average of **36.02 FPS**. All three reached the world with HDR10 active, frame generation off and zero critical errors. [Test method and frame pacing](README-LINUX-AMD.md#wave-2-ab-benchmark)
 
 For in-depth architecture notes, troubleshooting, and tuning flags, see **[README-LINUX-AMD.md](README-LINUX-AMD.md)**.
 

@@ -41,6 +41,17 @@ Measured hands-free via `scripts/auto-bench.py` (static baseline + 20 s 360° ca
 | **4K HDR10 FSR Balanced + FSR 3.1.6 FG (2x)** | **HDR10** | **36.77 base** (~73.5 disp) | **30.00 base** (~60.0 disp) | **21.46 base** | **17.27 base** | **0** |
 | *Reference: MiniXS v2.1.1 (same PC, PortWatch RT)* | *SDR* | *32.41 avg overall* | *38.53 ms avg* | *—* | *1.0 min FPS* | *10 error lines* |
 
+### Wave 2 A/B Benchmark
+
+RX 6800 XT 16 GiB, `portwatch-rt` at 3840×2160 HDR10, FSR 3.1.6 Quality, hardware RT and frame generation off. Each configuration ran three times with 25 seconds stationary and 25 seconds of camera rotation. Values are mean ± standard deviation across runs.
+
+| Configuration | Average FPS | 1% low proxy | 0.1% low proxy | Critical errors |
+| :--- | ---: | ---: | ---: | ---: |
+| `base-pw` | 36.02 ± 1.08 | 4.42 ± 5.24 | 1.34 ± 0.04 | 0 |
+| Wave 2 (`100cfb4`) | 38.29 ± 0.77 | 18.33 ± 2.58 | 5.72 ± 1.73 | 0 |
+
+The legacy harness estimates the lows from the slowest reported p99 and the maximum present interval across five-second windows. Per-frame MangoHud telemetry provides the frame distribution for evidence runs.
+
 ---
 
 ## Key Xbox Series X Parity & RDNA 2 Optimizations
