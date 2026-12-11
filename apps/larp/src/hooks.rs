@@ -969,6 +969,16 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
 /// `frame_render_phases_create` as it was.
 static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 
+/// Set once the title has built its render phases: the start was pressed
+/// and its world is being made (movies opened before are boot movies,
+/// `crate::intro`).
+static PHASES_BUILT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the title has built its render phases (left its boot screens).
+pub fn world_started() -> bool {
+    PHASES_BUILT.load(Ordering::Relaxed)
+}
+
 /// In place of `frame_render_phases_create()`: the function, which ends
 /// with the title's own wait for all its pipeline jobs, then the layer's
 /// wait for the host pipelines of what it created
@@ -976,6 +986,7 @@ static PHASES_CREATE: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn phases_created() -> u64 {
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
+    PHASES_BUILT.store(true, Ordering::Relaxed);
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
     result
