@@ -3,14 +3,34 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 
+usage() {
+    cat <<'EOF'
+Usage: scripts/run-linux.sh [options] [-- extra vodka.exe args]
+
+  --4k | --1440p      output resolution (default 4K, or LARP_RESOLUTION)
+  --hdr | --sdr       Wayland HDR10 on/off (default: on under Wayland)
+  --hud               MangoHud overlay (F9 toggles it)
+  --card-times        LARP_CARD_TIMES=1 (GPU zone timings)
+  --log PATH          log file (default /tmp/vodka_amd_play.log)
+  --check             readiness report (Proton, prefix, vkd3d-proton, GPU); does not launch
+  --print-env         print the environment the game would get; does not launch
+  -h, --help          this help
+
+Settings come from linux.env (see linux.env.example) and the environment.
+EOF
+}
+
 # Optional persistent user env (never tracked in git)
+config_files=()
 for cfg in "${XDG_CONFIG_HOME:-$HOME/.config}/vodka-linux-amd/linux.env" "$root/linux.env"; do
     if [[ -f "$cfg" ]]; then
         # shellcheck disable=SC1090
         source "$cfg"
+        config_files+=("$cfg")
     fi
 done
 
+mode="run"
 res_mode="4k"
 hdr_flag=""
 hud_flag="${VODKA_HUD:-}"
@@ -25,9 +45,57 @@ while [[ $# -gt 0 ]]; do
         --card-times) export LARP_CARD_TIMES=1; shift ;;
         --hud) hud_flag="1"; shift ;;
         --log) log_file="${2:?--log requires a path}"; shift 2 ;;
+        --check) mode="check"; shift ;;
+        --print-env) mode="print-env"; shift ;;
+        -h|--help) usage; exit 0 ;;
         *) extra_args+=("$1"); shift ;;
     esac
 done
+
+# --check collects problems instead of stopping at the first one.
+check_failures=0
+check_warnings=0
+check_line() {
+    local level="$1" label="$2" detail="$3"
+    case "$level" in
+        ok) printf '  [ ok ] %-22s %s\n' "$label" "$detail" ;;
+        info) printf '  [info] %-22s %s\n' "$label" "$detail" ;;
+        warn) printf '  [warn] %-22s %s\n' "$label" "$detail"; check_warnings=$((check_warnings + 1)) ;;
+        fail) printf '  [FAIL] %-22s %s\n' "$label" "$detail"; check_failures=$((check_failures + 1)) ;;
+    esac
+}
+# Stops a launch; --check and --print-env only report it.
+fail_or_report() {
+    local label="$1" message="$2"
+    if [[ "$mode" == "check" ]]; then
+        check_line fail "$label" "$message"
+    elif [[ "$mode" == "print-env" ]]; then
+        echo "warning: $message" >&2
+    else
+        echo "error: $message" >&2
+        exit 1
+    fi
+}
+# $HOME shown as ~ in reports.
+tilde() {
+    local p="$1"
+    if [[ "$p" == "$HOME"/* ]]; then
+        printf '~/%s' "${p#"$HOME"/}"
+    else
+        printf '%s' "$p"
+    fi
+}
+
+if [[ "$mode" == "check" ]]; then
+    echo "==> VODKA Linux+AMD readiness check (nothing is launched or changed)"
+    if [[ ${#config_files[@]} -gt 0 ]]; then
+        for cfg in "${config_files[@]}"; do
+            check_line ok "linux.env" "sourced $(tilde "$cfg")"
+        done
+    else
+        check_line info "linux.env" "none (copy linux.env.example to linux.env to set paths)"
+    fi
+fi
 
 if [[ -z "${LARP_RESOLUTION:-}" ]]; then
     if [[ "$res_mode" == "1440p" ]]; then
@@ -48,8 +116,10 @@ if [[ -z "$vodka_exe" ]]; then
     done
 fi
 if [[ -z "$vodka_exe" || ! -f "$vodka_exe" ]]; then
-    echo "error: vodka.exe not found. Run $root/scripts/build-linux.sh first." >&2
-    exit 1
+    fail_or_report "vodka.exe" "vodka.exe not found. Run $root/scripts/build-linux.sh first."
+    vodka_exe=""
+elif [[ "$mode" == "check" ]]; then
+    check_line ok "vodka.exe" "$(tilde "$vodka_exe")"
 fi
 
 # Locate game executable
@@ -58,38 +128,107 @@ if [[ -z "$game_exe" && -n "${GAME_DIR:-}" ]]; then
     game_exe="$GAME_DIR/game_scarlett_master.exe"
 fi
 if [[ -z "$game_exe" || ! -f "$game_exe" ]]; then
-    echo "error: GAME_EXE or GAME_DIR must point to GTA6 (game_scarlett_master.exe)." >&2
-    exit 1
+    fail_or_report "game" "GAME_EXE or GAME_DIR must point to GTA6 (game_scarlett_master.exe)."
+elif [[ "$mode" == "check" ]]; then
+    check_line ok "game" "game_scarlett_master.exe found"
 fi
 game_win="Z:${game_exe//\//\\}"
 
-# Locate Proton (GE-Proton or Proton - Experimental)
+# The name Proton gives itself (second field of its `version` file, e.g.
+# "GE-Proton11-17"), else the folder's name ("Proton-GE Latest" folders
+# hold whatever release was unpacked last).
+proton_name() {
+    local name=""
+    if [[ -r "$1/version" ]]; then
+        name="$(awk 'NR == 1 { print $NF }' "$1/version" 2>/dev/null || true)"
+    fi
+    printf '%s\n' "${name:-$(basename "$1")}"
+}
+
+# Locate Proton: the newest GE-Proton by version (sort -V, not the first
+# glob match, so GE-Proton11-17 wins over GE-Proton11-9 and GE-Proton10-x),
+# then Proton - Experimental, then the newest other compatibility tool.
+proton_auto=0
 if [[ -z "${PROTON_DIR:-}" ]]; then
-    for cand in \
-        "$HOME/.local/share/Steam/compatibilitytools.d"/GE-Proton* \
-        "$HOME/.local/share/Steam/steamapps/common/Proton - Experimental"; do
-        if [[ -x "$cand/files/bin/wine" ]]; then
-            PROTON_DIR="$cand"
-            break
-        fi
+    proton_auto=1
+    declare -A proton_seen=()
+    ge_list=()
+    other_list=()
+    for tools in \
+        "${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d" \
+        "$HOME/.local/share/Steam/compatibilitytools.d" \
+        "$HOME/.steam/root/compatibilitytools.d" \
+        "$HOME/.steam/steam/compatibilitytools.d"; do
+        for cand in "$tools"/*; do
+            [[ -x "$cand/files/bin/wine" ]] || continue
+            real="$(readlink -f "$cand")"
+            [[ -n "${proton_seen[$real]:-}" ]] && continue
+            proton_seen[$real]=1
+            name="$(proton_name "$cand")"
+            if [[ "$name" == GE-Proton* ]]; then
+                ge_list+=("$name"$'\t'"$cand")
+            else
+                other_list+=("$name"$'\t'"$cand")
+            fi
+        done
     done
+    pick_newest() { sort -t $'\t' -k1,1V | tail -n 1 | cut -f 2-; }
+    if [[ ${#ge_list[@]} -gt 0 ]]; then
+        PROTON_DIR="$(printf '%s\n' "${ge_list[@]}" | pick_newest)"
+    else
+        for cand in \
+            "${XDG_DATA_HOME:-$HOME/.local/share}/Steam/steamapps/common/Proton - Experimental" \
+            "$HOME/.steam/root/steamapps/common/Proton - Experimental"; do
+            if [[ -x "$cand/files/bin/wine" ]]; then
+                PROTON_DIR="$cand"
+                break
+            fi
+        done
+        if [[ -z "${PROTON_DIR:-}" && ${#other_list[@]} -gt 0 ]]; then
+            PROTON_DIR="$(printf '%s\n' "${other_list[@]}" | pick_newest)"
+        fi
+    fi
 fi
 wine_bin="${PROTON_DIR:+$PROTON_DIR/files/bin/wine}"
 if [[ -z "$wine_bin" || ! -x "$wine_bin" ]]; then
-    echo "error: Proton wine binary not found. Set PROTON_DIR." >&2
-    exit 1
+    fail_or_report "Proton" "Proton wine binary not found. Install GE-Proton (e.g. with ProtonUp-Qt) or set PROTON_DIR."
+    PROTON_DIR="${PROTON_DIR:-}"
+    wine_bin=""
+fi
+proton_desc="none"
+proton_warning=""
+if [[ -n "$wine_bin" ]]; then
+    proton_label="$(proton_name "$PROTON_DIR")"
+    proton_desc="$proton_label"
+    if [[ "$proton_auto" == "1" ]]; then
+        proton_desc="$proton_desc (newest found)"
+    fi
+    if [[ "$proton_label" =~ ^GE-Proton11-([0-9]+) ]] && (( BASH_REMATCH[1] < 16 )); then
+        proton_warning="$proton_label is older than GE-Proton11-16; earlier GE-Proton11 builds are reported to crash RADV once host ray tracing starts. Update GE-Proton."
+    elif [[ "$proton_label" != GE-Proton* ]]; then
+        proton_warning="$proton_label is not GE-Proton: VODKA is tested with GE-Proton (Wayland HDR layer, run outside the Steam Linux Runtime). It may work, but GE-Proton is the supported choice."
+    fi
+    if [[ "$mode" == "check" ]]; then
+        check_line ok "Proton" "$proton_desc at $(tilde "$PROTON_DIR")"
+        if [[ -n "$proton_warning" ]]; then
+            check_line warn "Proton version" "$proton_warning"
+        fi
+    fi
 fi
 
-# Wine / Proton prefix (run wine directly so CUI stdout/stderr logs are preserved)
+# Wine / Proton prefix (run wine directly so CUI stdout/stderr logs are preserved).
+# Running wine directly skips the `proton` script, and with it Proton's own
+# prefix setup (vkd3d-proton and DXVK copied into system32, d3d12=n), which
+# is done below instead.
 export STEAM_COMPAT_CLIENT_INSTALL_PATH="${STEAM_COMPAT_CLIENT_INSTALL_PATH:-$HOME/.local/share/Steam}"
 export STEAM_COMPAT_DATA_PATH="${STEAM_COMPAT_DATA_PATH:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/proton_compat}"
 export WINEPREFIX="${WINEPREFIX:-$STEAM_COMPAT_DATA_PATH/pfx}"
 export WINESERVER="${WINESERVER:-$PROTON_DIR/files/bin/wineserver}"
-if [[ -d "$PROTON_DIR/files/lib/x86_64-linux-gnu" ]]; then
+if [[ -n "$PROTON_DIR" && -d "$PROTON_DIR/files/lib/x86_64-linux-gnu" ]]; then
     export LD_LIBRARY_PATH="$PROTON_DIR/files/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 fi
 export WINEDEBUG="${WINEDEBUG:--all}"
-mkdir -p "$WINEPREFIX"
+sys32="$WINEPREFIX/drive_c/windows/system32"
 
 # Linux + AMD RADV stack
 export AMD_VULKAN_ICD=RADV
@@ -120,17 +259,82 @@ if [[ -z "${LSFGVK_PROFILE:-}" ]]; then
     export DISABLE_LSFGVK=1
 fi
 
-# Optional custom vkd3d-proton DLLs (e.g. VIctory-xmem's deps/vkd3d/build/libs)
+# vkd3d-proton is required: Wine's builtin d3d12 (upstream vkd3d) cannot make
+# the host device next to DXVK's dxgi ("Unknown interface query 17399d75",
+# 0x80004002) and has no enhanced barriers. By default Proton's own
+# vkd3d-proton is used; VKD3D_DLL_DIR points at a custom build instead
+# (e.g. a vkd3d-proton build tree's libs/, or a release's x64/ folder).
+proton_wine_lib=""
+for cand in "$PROTON_DIR/files/lib/wine" "$PROTON_DIR/files/lib64/wine"; do
+    if [[ -n "$PROTON_DIR" && -d "$cand/vkd3d-proton" ]]; then
+        proton_wine_lib="$cand"
+        break
+    fi
+done
+proton_vkd3d_dir="${proton_wine_lib:+$proton_wine_lib/vkd3d-proton/x86_64-windows}"
+proton_dxvk_dir="${proton_wine_lib:+$proton_wine_lib/dxvk/x86_64-windows}"
+
+vkd3d_d3d12=""
+vkd3d_d3d12core=""
+vkd3d_from=""
+vkd3d_version=""
+vkd3d_custom=0
+if [[ -n "${VKD3D_DLL_DIR:-}" ]]; then
+    for layout in "d3d12/d3d12.dll d3d12core/d3d12core.dll" "d3d12.dll d3d12core.dll" "x64/d3d12.dll x64/d3d12core.dll"; do
+        read -r a b <<<"$layout"
+        if [[ -f "$VKD3D_DLL_DIR/$a" && -f "$VKD3D_DLL_DIR/$b" ]]; then
+            vkd3d_d3d12="$VKD3D_DLL_DIR/$a"
+            vkd3d_d3d12core="$VKD3D_DLL_DIR/$b"
+            break
+        fi
+    done
+    if [[ -n "$vkd3d_d3d12" ]]; then
+        vkd3d_custom=1
+        vkd3d_from="VKD3D_DLL_DIR"
+        sum="$(sha256sum "$vkd3d_d3d12core" 2>/dev/null | cut -c1-12 || true)"
+        vkd3d_version="custom build (d3d12core sha256 ${sum:-unknown})"
+        # A build tree inside a vkd3d(-proton) checkout: its commit too.
+        vkd3d_git="$(dirname "$vkd3d_d3d12core")"
+        vkd3d_top="$(git -C "$vkd3d_git" rev-parse --show-toplevel 2>/dev/null || true)"
+        if [[ "$(basename "${vkd3d_top:-none}")" == *vkd3d* ]]; then
+            vkd3d_desc="$(git -C "$vkd3d_git" describe --always --tags --dirty 2>/dev/null || true)"
+            if [[ -n "$vkd3d_desc" ]]; then
+                vkd3d_version="custom build $vkd3d_desc (d3d12core sha256 ${sum:-unknown})"
+            fi
+        fi
+    else
+        msg="VKD3D_DLL_DIR has no d3d12.dll + d3d12core.dll (looked for d3d12/, flat and x64/ layouts); using Proton's vkd3d-proton"
+        if [[ "$mode" == "check" ]]; then
+            check_line warn "VKD3D_DLL_DIR" "$msg"
+        else
+            echo "warning: $msg" >&2
+        fi
+    fi
+fi
+if [[ -z "$vkd3d_d3d12" && -n "$proton_vkd3d_dir" && -f "$proton_vkd3d_dir/d3d12.dll" && -f "$proton_vkd3d_dir/d3d12core.dll" ]]; then
+    vkd3d_d3d12="$proton_vkd3d_dir/d3d12.dll"
+    vkd3d_d3d12core="$proton_vkd3d_dir/d3d12core.dll"
+    vkd3d_from="${proton_label:-Proton}"
+    # "<commit> vkd3d-proton (vkd3d-1.1-5799-g16ff748bd)"
+    vkd3d_version="$(sed -n 's/.*(\(.*\)).*/\1/p' "$proton_wine_lib/vkd3d-proton/version" 2>/dev/null | head -n 1 || true)"
+    vkd3d_version="${vkd3d_version:-unknown version}"
+fi
+dxvk_dxgi=""
+if [[ -n "$proton_dxvk_dir" && -f "$proton_dxvk_dir/dxgi.dll" ]]; then
+    dxvk_dxgi="$proton_dxvk_dir/dxgi.dll"
+fi
+if [[ -z "$vkd3d_d3d12" ]]; then
+    fail_or_report "vkd3d-proton" "no vkd3d-proton found (Proton has no files/lib/wine/vkd3d-proton, VKD3D_DLL_DIR unset or empty): use GE-Proton or set VKD3D_DLL_DIR."
+fi
+
 vkd3d_cfg="pipeline_library_app_cache"
 if [[ "${LARP_VKD3D_HEAP_ROBUSTNESS:-0}" != "1" ]]; then
     vkd3d_cfg="$vkd3d_cfg,no_default_heap_robustness"
 fi
-dll_overrides="dxgi=n,b;d3dcompiler_47=n,b;amdxc64=d;winemenubuilder.exe=d"
-if [[ -n "${VKD3D_DLL_DIR:-}" && -f "$VKD3D_DLL_DIR/d3d12/d3d12.dll" && -f "$VKD3D_DLL_DIR/d3d12core/d3d12core.dll" ]]; then
-    export WINEDLLPATH="$VKD3D_DLL_DIR/d3d12:$VKD3D_DLL_DIR/d3d12core${WINEDLLPATH:+:$WINEDLLPATH}"
-    dll_overrides="d3d12=n;d3d12core=n;$dll_overrides"
+if [[ "$vkd3d_custom" == "1" ]]; then
     vkd3d_cfg="$vkd3d_cfg,memory_allocator_skip_image_heap_clear"
 fi
+dll_overrides="d3d12=n;d3d12core=n;dxgi=n,b;d3dcompiler_47=n,b;amdxc64=d;winemenubuilder.exe=d"
 
 # Native Wayland HDR10 (winewayland.drv + VkLayer_GE_hdr_colorspace)
 wayland_drv="$PROTON_DIR/files/lib/wine/x86_64-windows/winewayland.drv"
@@ -190,12 +394,41 @@ if [[ "$hud_flag" == "1" ]]; then
         echo "warning: --hud requested but MangoHud is not installed" >&2
     fi
 fi
+
+# Whether a WINEDLLOVERRIDES value loads `$2` native first ("d3d12=n",
+# "d3d12,d3d12core=n,b", "d3d12.dll=n").
+override_is_native() {
+    local entry names name want="$2"
+    local -a entries list
+    IFS=';' read -ra entries <<<"$1"
+    for entry in "${entries[@]}"; do
+        [[ "$entry" == *=* ]] || continue
+        names="${entry%%=*}"
+        IFS=',' read -ra list <<<"$names"
+        for name in "${list[@]}"; do
+            name="${name%.dll}"
+            if [[ "$name" == "$want" ]]; then
+                [[ "${entry#*=}" == n* ]] && return 0
+                return 1
+            fi
+        done
+    done
+    return 1
+}
+overrides_warning=""
+if [[ -n "${WINEDLLOVERRIDES:-}" ]]; then
+    if ! override_is_native "$WINEDLLOVERRIDES" d3d12 || ! override_is_native "$WINEDLLOVERRIDES" d3d12core; then
+        overrides_warning="WINEDLLOVERRIDES is set without d3d12=n;d3d12core=n: Wine's builtin d3d12 loads instead of vkd3d-proton and VODKA stops at startup (no host D3D12 device, exit code 112). Add 'd3d12=n;d3d12core=n;' to it, or unset it to use the script's default."
+    fi
+fi
 export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-$dll_overrides}"
 
 # Runtime data, cache, and upscaler/FG paths
 data_root="${LARP_DATA_LINUX:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/data}"
 cache_root="${LARP_CACHE_LINUX:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka-linux-amd}"
-mkdir -p "$data_root" "$cache_root/mesa-cache" "$cache_root/vkd3d-cache"
+if [[ "$mode" == "run" ]]; then
+    mkdir -p "$data_root" "$cache_root/mesa-cache" "$cache_root/vkd3d-cache"
+fi
 export LARP_DATA_DIR="${LARP_DATA_DIR:-Z:${data_root//\//\\}}"
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-Z:${cache_root//\//\\}}"
 export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$cache_root/mesa-cache}"
@@ -262,6 +495,15 @@ export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-10}"
 export LARP_PIPELINE_WORKERS="${LARP_PIPELINE_WORKERS:-12}"
 export LARP_IN_WORLD_PIPELINE_WORKERS="${LARP_IN_WORLD_PIPELINE_WORKERS:-3}"
 
+# The first AMD card's sysfs device folder (mem_info_* there).
+amd_card=""
+for dev in /sys/class/drm/card*/device; do
+    if [[ -r "$dev/vendor" && "$(<"$dev/vendor")" == "0x1002" && -r "$dev/mem_info_vram_total" ]]; then
+        amd_card="$dev"
+        break
+    fi
+done
+
 # Auto-detect dedicated VRAM headroom so VODKA trims caches before spilling into shared RAM
 card_budget_mb="${LARP_CARD_BUDGET_MB:-}"
 if [[ -z "$card_budget_mb" ]]; then
@@ -295,14 +537,197 @@ if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1;
     launch_prefix+=(gamemoderun)
 fi
 
+# ---- What a DLL file is (Wine writes "Wine builtin DLL" at 0x40 of its PE builtins) ----
+dll_marker() {
+    { dd if="$1" bs=1 skip=64 count=16 2>/dev/null || true; } | tr -d '\000'
+}
+dll_is_wine_builtin() {
+    [[ -f "$1" && "$(dll_marker "$1")" == "Wine builtin DLL" ]]
+}
+# "missing", "wine-builtin", "same" (identical to $2) or "other".
+dll_state() {
+    local file="$1" want="${2:-}"
+    if [[ ! -e "$file" ]]; then
+        echo missing
+    elif dll_is_wine_builtin "$file"; then
+        echo wine-builtin
+    elif [[ -n "$want" ]] && cmp -s "$file" "$want"; then
+        echo same
+    else
+        echo other
+    fi
+}
+
+mesa_version() {
+    local v=""
+    if command -v vulkaninfo >/dev/null 2>&1; then
+        v="$(timeout 15 vulkaninfo --summary 2>/dev/null | awk -F'= ' '/driverName/ { d = $2 } /driverInfo/ && d ~ /radv/ { print $2; exit }' || true)"
+    fi
+    if [[ -z "$v" ]] && command -v pacman >/dev/null 2>&1; then
+        v="$(pacman -Q vulkan-radeon 2>/dev/null | awk '{ print "vulkan-radeon " $2 }' || true)"
+    fi
+    if [[ -z "$v" ]] && command -v dpkg-query >/dev/null 2>&1; then
+        v="$(dpkg-query -W -f='mesa-vulkan-drivers ${Version}' mesa-vulkan-drivers 2>/dev/null || true)"
+    fi
+    if [[ -z "$v" ]] && command -v rpm >/dev/null 2>&1; then
+        v="$(rpm -q --qf 'mesa-vulkan-drivers %{VERSION}' mesa-vulkan-drivers 2>/dev/null || true)"
+    fi
+    printf '%s\n' "${v:-unknown (install vulkan-tools for vulkaninfo)}"
+}
+
+if [[ "$mode" == "check" ]]; then
+    # Prefix
+    if [[ -f "$WINEPREFIX/system.reg" ]]; then
+        check_line ok "Wine prefix" "initialised at $(tilde "$WINEPREFIX")"
+    elif [[ -d "$WINEPREFIX" ]]; then
+        check_line warn "Wine prefix" "$(tilde "$WINEPREFIX") exists but is not initialised; the next launch runs wineboot first"
+    else
+        check_line info "Wine prefix" "$(tilde "$WINEPREFIX") does not exist yet; the next launch creates it"
+    fi
+
+    # vkd3d-proton: the source the launch uses, and what the prefix holds
+    if [[ -n "$vkd3d_d3d12" ]]; then
+        check_line ok "vkd3d-proton" "$vkd3d_version from $vkd3d_from"
+    fi
+    for dll in d3d12 d3d12core; do
+        src="$vkd3d_d3d12"
+        [[ "$dll" == d3d12core ]] && src="$vkd3d_d3d12core"
+        case "$(dll_state "$sys32/$dll.dll" "$src")" in
+            same) check_line ok "prefix $dll.dll" "vkd3d-proton, same as $vkd3d_from's" ;;
+            missing) check_line info "prefix $dll.dll" "not there yet; the launch copies vkd3d-proton's in" ;;
+            wine-builtin) check_line warn "prefix $dll.dll" "Wine builtin (upstream vkd3d: 'no D3D12 device 0x80004002'); the launch replaces it with vkd3d-proton's" ;;
+            other)
+                what="a different vkd3d-proton build than $vkd3d_from's"
+                if [[ "$vkd3d_custom" == "1" && -n "$proton_vkd3d_dir" ]] && cmp -s "$sys32/$dll.dll" "$proton_vkd3d_dir/$dll.dll"; then
+                    what="Proton's vkd3d-proton, not VKD3D_DLL_DIR's"
+                fi
+                check_line warn "prefix $dll.dll" "$what; the launch replaces it" ;;
+        esac
+    done
+    if [[ -n "$dxvk_dxgi" ]]; then
+        case "$(dll_state "$sys32/dxgi.dll" "$dxvk_dxgi")" in
+            same) check_line ok "prefix dxgi.dll" "DXVK, same as Proton's" ;;
+            missing) check_line info "prefix dxgi.dll" "not there yet; the launch copies Proton's DXVK dxgi in" ;;
+            wine-builtin) check_line warn "prefix dxgi.dll" "Wine builtin; the launch replaces it with Proton's DXVK dxgi" ;;
+            other) check_line warn "prefix dxgi.dll" "a different dxgi than Proton's DXVK; the launch replaces it" ;;
+        esac
+    fi
+    if [[ -n "$vodka_exe" ]]; then
+        for dll in d3d12 d3d12core dxgi; do
+            if [[ -e "$(dirname "$vodka_exe")/$dll.dll" ]]; then
+                check_line warn "app-dir $dll.dll" "a $dll.dll beside vodka.exe is loaded before the prefix's; remove it unless it is the vkd3d-proton/DXVK you want"
+            fi
+        done
+    fi
+    if [[ -n "$overrides_warning" ]]; then
+        check_line fail "WINEDLLOVERRIDES" "$overrides_warning"
+    else
+        check_line ok "WINEDLLOVERRIDES" "d3d12 and d3d12core load native (vkd3d-proton)"
+    fi
+
+    # d3dcompiler_47: our compute passes (ray tracing structures, indirect
+    # argument checks) are compiled with D3DCompile at run time.
+    # Wine's builtin (vkd3d-shader) has no RWByteAddressBuffer.Load4, which
+    # the ray tracing pool copy pass uses, so host ray tracing turns off.
+    d3dc_hint="host ray tracing turns off ('a pass of ours does not compile'): install a native d3dcompiler_47 (README-LINUX-AMD.md, Troubleshooting)"
+    case "$(dll_state "$sys32/d3dcompiler_47.dll")" in
+        wine-builtin) check_line warn "d3dcompiler_47" "Wine builtin (vkd3d-shader): $d3dc_hint" ;;
+        missing) check_line warn "d3dcompiler_47" "none in the prefix (Wine's builtin will be used): $d3dc_hint" ;;
+        *) check_line ok "d3dcompiler_47" "native ($(stat -c %s "$sys32/d3dcompiler_47.dll" 2>/dev/null || echo '?') bytes)" ;;
+    esac
+
+    # GPU, driver, kernel
+    if [[ -n "$amd_card" ]]; then
+        vram_total="$(<"$amd_card/mem_info_vram_total")"
+        vis_total="$(cat "$amd_card/mem_info_vis_vram_total" 2>/dev/null || echo 0)"
+        check_line ok "GPU" "AMD $(cat "$amd_card/device" 2>/dev/null || echo '?'), $((vram_total / 1048576)) MiB VRAM, card budget ${card_budget_mb:-auto} MB"
+        if [[ "$vis_total" =~ ^[0-9]+$ ]] && (( vis_total > 0 && vis_total >= vram_total )); then
+            check_line ok "ReBAR" "on (CPU sees all $((vis_total / 1048576)) MiB)"
+        else
+            check_line warn "ReBAR" "off (CPU sees $(( ${vis_total:-0} / 1048576 )) MiB of VRAM): enable Resizable BAR / Above 4G decoding in the firmware for LARP_HEAP_DIRECT"
+        fi
+    else
+        check_line warn "GPU" "no AMD card found in /sys/class/drm (VODKA Linux+AMD targets RADV)"
+    fi
+    check_line info "Mesa" "$(mesa_version)${VK_DRIVER_FILES:+ (custom ICD $(tilde "$VK_DRIVER_FILES"))}"
+    check_line info "kernel" "$(uname -r)"
+    if [[ -c /dev/ntsync ]]; then
+        if [[ -r /dev/ntsync && -w /dev/ntsync ]]; then
+            check_line ok "ntsync" "/dev/ntsync usable"
+        else
+            check_line warn "ntsync" "/dev/ntsync exists but is not read/writable by you; Wine falls back to fsync"
+        fi
+    else
+        check_line info "ntsync" "no /dev/ntsync (load the ntsync module on kernel 6.14+); Wine uses fsync"
+    fi
+
+    # Runtime DLLs
+    if [[ -n "${LARP_FSR_PATH:-}" ]]; then
+        check_line ok "FSR runtime" "LARP_FSR_PATH set"
+    else
+        check_line warn "FSR runtime" "no fsr/ folder in $(tilde "$runtime_dir") (VODKA_RUNTIME_DIR): FSR upscaling will not be there"
+    fi
+    if [[ "$check_failures" -gt 0 ]]; then
+        echo "==> $check_failures problem(s), $check_warnings warning(s): fix the [FAIL] lines before launching."
+        exit 1
+    fi
+    echo "==> Ready ($check_warnings warning(s)). The launch syncs vkd3d-proton/DXVK into the prefix when they differ."
+    exit 0
+fi
+
+if [[ "$mode" == "print-env" ]]; then
+    env | grep -E '^(WINE|STEAM_COMPAT_|VKD3D_|DXVK_|RADV_|radv_|MESA_|AMD_|VK_|LARP_|GLIBC_TUNABLES=|LD_LIBRARY_PATH=|PROTON_|SDL_|DISABLE_LSFG|MANGOHUD|WAYLANDDRV_)' | LC_ALL=C sort
+    printf 'COMMAND='
+    printf '%q ' "${launch_prefix[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console series-x "${budget_args[@]}" "${extra_args[@]}"
+    printf '\n'
+    exit 0
+fi
+
+# ---- Launch: bring the prefix to what this launch needs ----
+mkdir -p "$WINEPREFIX"
+if [[ ! -f "$WINEPREFIX/system.reg" ]]; then
+    echo "==> Creating the Wine prefix (first run, takes a minute)"
+    WINEDLLOVERRIDES="mscoree=;mshtml=;winemenubuilder.exe=d" "$wine_bin" wineboot -u >/dev/null 2>&1 || true
+    "$WINESERVER" -w >/dev/null 2>&1 || true
+fi
+# Copies `src` over the prefix's `dst` when they differ. Written beside it
+# first and renamed, so a symlink there (into a Proton install) is
+# replaced, never written through.
+sync_dll() {
+    local src="$1" dst="$2" from="$3"
+    if cmp -s "$src" "$dst"; then
+        return 0
+    fi
+    mkdir -p "$(dirname "$dst")"
+    cp -f "$src" "$dst.vodka-new"
+    chmod u+w "$dst.vodka-new"
+    mv -f "$dst.vodka-new" "$dst"
+    echo "    Prefix:      $(basename "$dst") <- $from"
+}
+sync_dll "$vkd3d_d3d12" "$sys32/d3d12.dll" "vkd3d-proton ($vkd3d_from)"
+sync_dll "$vkd3d_d3d12core" "$sys32/d3d12core.dll" "vkd3d-proton ($vkd3d_from)"
+if [[ -n "$dxvk_dxgi" ]]; then
+    sync_dll "$dxvk_dxgi" "$sys32/dxgi.dll" "DXVK (${proton_label:-Proton})"
+fi
+
 echo "==> Launching VODKA Linux+AMD ($LARP_RESOLUTION)"
 echo "    Exe:         $vodka_exe"
 echo "    Wine:        $wine_bin"
+echo "    Proton:      $proton_desc"
 echo "    Display:     $display_desc"
 echo "    Mesa ICD:    ${VK_DRIVER_FILES:-system} (RADV_DEBUG=${RADV_DEBUG:-default})"
-echo "    vkd3d:       ${VKD3D_DLL_DIR:-proton-builtin} ($VKD3D_CONFIG)"
+echo "    vkd3d:       vkd3d-proton $vkd3d_version from $vkd3d_from ($VKD3D_CONFIG)"
 echo "    Card budget: ${card_budget_mb:-auto} MB | Async compute: $LARP_ASYNC_COMPUTE | Mip bias: $LARP_MIP_BIAS | RT fast trace: $LARP_RT_FAST_TRACE"
 echo "    OS Stack:    prefix='${launch_prefix[*]:-none}' | CPU governor=${cpu_gov:-unknown}"
+if [[ -n "$proton_warning" ]]; then
+    echo "    Warning:     $proton_warning"
+fi
+if [[ -n "$overrides_warning" ]]; then
+    echo "warning: $overrides_warning" >&2
+fi
+if [[ ! -f "$sys32/d3dcompiler_47.dll" ]] || dll_is_wine_builtin "$sys32/d3dcompiler_47.dll"; then
+    echo "    Warning:     d3dcompiler_47 is Wine's builtin: host ray tracing turns off; see README-LINUX-AMD.md (Troubleshooting) for a native one"
+fi
 if [[ "$cpu_gov" == "powersave" ]]; then
     echo "    Tip: CPU governor is 'powersave'; add your user to the 'gamemode' group for max 1%/0.1% lows."
 fi

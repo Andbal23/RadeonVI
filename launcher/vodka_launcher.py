@@ -549,7 +549,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             ("GAME_DIR", "GTA VI Folder (game_scarlett_master.exe)"),
             ("PROTON_DIR", "GE-Proton Folder"),
             ("MESA_ICD", "Mesa RADV ICD JSON (optional)"),
-            ("VKD3D_DLL_DIR", "Custom vkd3d-proton DLLs (optional)"),
+            ("VKD3D_DLL_DIR", "Custom vkd3d-proton build (optional; default: Proton's own vkd3d-proton)"),
             ("VODKA_RUNTIME_DIR", "Runtime DLLs Folder (fsr/xess/SDL3.dll)"),
             ("LARP_DATA_LINUX", "Runtime Data / Saves Folder"),
             ("LARP_CACHE_LINUX", "Shader & Pipeline Cache Folder"),

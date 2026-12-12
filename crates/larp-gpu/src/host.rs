@@ -1719,20 +1719,128 @@ fn vkd3d_reports_faults() -> Option<String> {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
-/// The host GPU, created on first use; `None` without one (a run then
-/// behaves as before: nothing executes).
+/// The process's exit code when there is no host D3D12 device at the start
+/// (`host`): distinct from a crash's and from a device removal's
+/// (`DXGI_ERROR_DEVICE_REMOVED`), and below 256, so a Linux launcher sees
+/// it as it is.
+pub const NO_HOST_DEVICE_EXIT: u32 = 112;
+
+/// The host GPU, created on first use. Without one nothing the title
+/// records can run (no frame, no upscaler, no ray tracing, no water
+/// readback), so the run ends here, at the start, with what failed and
+/// what to do, and exit code [`NO_HOST_DEVICE_EXIT`]. `None` only when
+/// `LARP_ALLOW_NO_HOST_DEVICE=1` (or in this crate's unit tests): the old
+/// behaviour, where a run goes on and nothing executes.
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
         Ok(host) => Some(host),
         Err(e) => {
-            tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run");
+            no_host_device(&e);
             None
         }
     })
     .as_ref()
 }
 
-fn create() -> windows::core::Result<Host> {
+/// Why the host device could not be made: the step, and the D3D12 error.
+struct NoDevice {
+    step: &'static str,
+    error: windows::core::Error,
+}
+
+impl NoDevice {
+    fn at(step: &'static str) -> impl FnOnce(windows::core::Error) -> NoDevice {
+        move |error| NoDevice { step, error }
+    }
+}
+
+impl From<windows::core::Error> for NoDevice {
+    fn from(error: windows::core::Error) -> NoDevice {
+        NoDevice { step: "making the host device's queues, fences and event", error }
+    }
+}
+
+impl std::fmt::Display for NoDevice {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        // Under Wine the error's text is often empty (no system message
+        // for the code): then the code alone.
+        let code = self.error.code().0 as u32;
+        match self.error.message() {
+            m if m.is_empty() => write!(f, "{} failed: HRESULT {code:#010x}", self.step),
+            m => write!(f, "{} failed: {m} (HRESULT {code:#010x})", self.step),
+        }
+    }
+}
+
+/// Whether a run may go on without a host device (`LARP_ALLOW_NO_HOST_DEVICE=1`,
+/// for tests and offline tools on a machine without a D3D12 GPU).
+fn no_host_device_allowed() -> bool {
+    cfg!(test)
+        || std::env::var("LARP_ALLOW_NO_HOST_DEVICE")
+            .is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true" | "yes"))
+}
+
+/// Whether the `d3d12.dll` this process loaded is one of Wine's own
+/// builtin DLLs (upstream vkd3d behind Wine's d3d12) rather than
+/// vkd3d-proton: Wine writes "Wine builtin DLL" into the DOS stub of its
+/// PE builtins, at 0x40, where other DLLs have the stub's code.
+fn d3d12_is_wine_builtin() -> bool {
+    if !on_wine() {
+        return false;
+    }
+    // SAFETY: a lookup of a module the process has loaded (it imports
+    // `D3D12CreateDevice`); its headers stay mapped while it is loaded,
+    // and the DOS header and stub are within the first page.
+    unsafe {
+        let Ok(module) = GetModuleHandleW(w!("d3d12.dll")) else { return false };
+        let base = module.0 as *const u8;
+        if base.is_null() {
+            return false;
+        }
+        std::slice::from_raw_parts(base.add(0x40), 16) == b"Wine builtin DLL"
+    }
+}
+
+/// Says why there is no host device, with what to do, and, unless a run
+/// without one is allowed ([`no_host_device_allowed`]), ends the process
+/// with [`NO_HOST_DEVICE_EXIT`].
+fn no_host_device(e: &NoDevice) {
+    let hint = if d3d12_is_wine_builtin() {
+        "d3d12.dll is Wine's builtin (upstream vkd3d), not vkd3d-proton: it asks the adapter for a Wine-only \
+         interface that DXVK's dxgi does not have (\"Unknown interface query 17399d75\", E_NOINTERFACE \
+         0x80004002), and lacks the enhanced barriers the layer needs. Launch with vkd3d-proton: \
+         WINEDLLOVERRIDES with d3d12=n;d3d12core=n and vkd3d-proton's d3d12.dll and d3d12core.dll in the \
+         prefix's system32 (scripts/run-linux.sh does both; `scripts/run-linux.sh --check` shows what \
+         the prefix has)"
+    } else if on_wine() {
+        "the layer needs vkd3d-proton (d3d12=n;d3d12core=n) on a GPU with D3D12 feature level 12_0 and \
+         enhanced barriers (Mesa RADV); `scripts/run-linux.sh --check` shows what the prefix has"
+    } else {
+        "the layer needs a D3D12 GPU with feature level 12_0 and enhanced barriers, and an up-to-date \
+         graphics driver"
+    };
+    tracing::error!(error = %e, "host device: no D3D12 device; command lists will not run: {hint}");
+    if no_host_device_allowed() {
+        tracing::warn!("host device: the run goes on without one (LARP_ALLOW_NO_HOST_DEVICE): nothing will draw");
+        return;
+    }
+    tracing::error!(
+        exit_code = NO_HOST_DEVICE_EXIT,
+        "host device: none, so the run ends now (LARP_ALLOW_NO_HOST_DEVICE=1 keeps it going, drawing nothing)"
+    );
+    {
+        use std::io::Write;
+        let mut err = std::io::stderr().lock();
+        let _ = writeln!(err, "larp: no host D3D12 device: {e}\nlarp: {hint}");
+        let _ = err.flush();
+    }
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    // SAFETY: ends our own process.
+    unsafe { TerminateProcess(GetCurrentProcess(), NO_HOST_DEVICE_EXIT) };
+    std::process::exit(NO_HOST_DEVICE_EXIT as i32)
+}
+
+fn create() -> Result<Host, NoDevice> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -1784,15 +1892,20 @@ fn create() -> windows::core::Result<Host> {
             }
         }
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)
+            .map_err(NoDevice::at("D3D12CreateDevice (default adapter, feature level 12_0)"))?;
+        let device = device
+            .ok_or_else(windows::core::Error::empty)
+            .map_err(NoDevice::at("D3D12CreateDevice (default adapter, feature level 12_0): no device returned"))?;
         // Before any swap chain is made (skip Streamline if Intel XeSS FG is requested).
         if !crate::xefg::on() {
             crate::streamline::init(&device);
         }
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        enhanced_barriers(&device)?;
+        enhanced_barriers(&device).map_err(NoDevice::at(
+            "the enhanced barriers check (D3D12_OPTIONS12, ID3D12Device10, ID3D12GraphicsCommandList7)",
+        ))?;
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
