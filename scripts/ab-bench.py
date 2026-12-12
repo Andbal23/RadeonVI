@@ -57,7 +57,7 @@ GPU_METRICS = [
     "vram_peak_mb", "vram_median_mb", "vram_slope_mb_min", "gtt_peak_mb", "rss_peak_mb",
     "gpu_temp_max_c", "sclk_mean_mhz", "gpu_busy_mean_pct",
 ]
-META_KEYS = ["git_commit", "git_dirty", "proton_version", "vkd3d_proton", "mesa", "kernel"]
+META_KEYS = ["git_commit", "git_dirty", "proton_version", "vkd3d_proton", "mesa", "kernel", "fsr4", "fsr4_provider", "fsr_runs"]
 COMPARE_METRICS = ["avg_fps", "p1_low_fps", "p01_low_fps", "delta_p95_ms", "spikes_50"]
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -226,6 +226,8 @@ def common_meta(runs: list[dict]) -> dict:
 
 def base_env(label: str) -> dict[str, str]:
     env = os.environ.copy()
+    env.pop("FSR_WATERMARK", None)
+    env.pop("FSR_FG_WATERMARK", None)
     env["VODKA_LAB_RECORD"] = "0"
     env["VODKA_BACKEND"] = f"ab:{label}"
     return env
@@ -386,6 +388,60 @@ def cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+def iq_compare_images(
+    img_a: Path,
+    img_b: Path,
+    out_dir: Path,
+    rois: list[tuple[str, str]] | None = None,
+) -> dict:
+    """Compare two PNGs with `magick compare -metric PSNR` and crop ROIs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    diff_png = out_dir / "diff.png"
+    proc = subprocess.run(
+        ["magick", "compare", "-metric", "PSNR", str(img_a), str(img_b), str(diff_png)],
+        capture_output=True,
+        text=True,
+    )
+    # `magick compare` prints metric to stderr and exits 1 when images differ.
+    psnr_raw = (proc.stderr or proc.stdout).strip().splitlines()[-1] if (proc.stderr or proc.stdout).strip() else ""
+    roi_list = rois if rois is not None else [
+        ("center", "640x640+1600+760"),
+        ("face", "512x512+1664+420"),
+        ("foliage", "640x640+320+400"),
+        ("road", "640x640+1600+1400"),
+    ]
+    cropped: list[dict[str, str]] = []
+    for name, geom in roi_list:
+        out_a = out_dir / f"roi_{name}_a.png"
+        out_b = out_dir / f"roi_{name}_b.png"
+        subprocess.run(["magick", str(img_a), "-crop", geom, "+repage", str(out_a)], check=True)
+        subprocess.run(["magick", str(img_b), "-crop", geom, "+repage", str(out_b)], check=True)
+        cropped.append({"name": name, "geometry": geom, "a": out_a.name, "b": out_b.name})
+    summary = {"img_a": str(img_a), "img_b": str(img_b), "psnr": psnr_raw, "diff": diff_png.name, "rois": cropped}
+    (out_dir / "iq_ab.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary
+
+
+def cmd_iq_ab(args: argparse.Namespace) -> int:
+    out_dir = Path(args.out_dir) if args.out_dir else (STATE / "iq-ab" / args.item)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.img_a and args.img_b:
+        summary = iq_compare_images(Path(args.img_a), Path(args.img_b), out_dir)
+        print(f"IQ A/B ({args.item}): PSNR={summary['psnr']} -> {out_dir}")
+        return 0
+
+    args.runs = 1
+    ea, eb = parse_env(args.env_a), parse_env(args.env_b)
+    ea.setdefault("LARP_FRAME_GENERATION", "off")
+    eb.setdefault("LARP_FRAME_GENERATION", "off")
+    results = run_series(args, [(args.label_a, ea), (args.label_b, eb)], [0, 1])
+    for label, env_map in ((args.label_a, ea), (args.label_b, eb)):
+        if results[label]:
+            save(label, args.preset, env_map, results[label])
+    print(f"IQ A/B runs complete for {args.item}; compare static PNGs with: ab-bench.py iq-ab --item {args.item} --img-a <A.png> --img-b <B.png>")
+    return 0
+
+
 def cmd_list(_: argparse.Namespace) -> int:
     for p in sorted(STATE.glob("*.json"), key=lambda p: p.stat().st_mtime):
         r = json.loads(p.read_text())
@@ -436,6 +492,17 @@ def main() -> int:
     c.add_argument("b")
     c.add_argument("--alpha", type=float, default=0.05)
     c.set_defaults(func=cmd_compare)
+    iq = sub.add_parser("iq-ab", help="run 1x A/B or compare two PNGs (PSNR, diff, ROI crops)")
+    iq.add_argument("--item", required=True, help="item folder name (e.g. IQ-1)")
+    iq.add_argument("--label-a", default="arm-a")
+    iq.add_argument("--label-b", default="arm-b")
+    iq.add_argument("--env-a", action="append", default=[], metavar="KEY=VALUE")
+    iq.add_argument("--env-b", action="append", default=[], metavar="KEY=VALUE")
+    iq.add_argument("--img-a", help="compare existing PNG A instead of launching")
+    iq.add_argument("--img-b", help="compare existing PNG B instead of launching")
+    iq.add_argument("--out-dir", help="output folder for PSNR/diff/ROIs")
+    add_run_options(iq)
+    iq.set_defaults(func=cmd_iq_ab)
     sub.add_parser("list", help="list stored results").set_defaults(func=cmd_list)
     args = p.parse_args()
     STATE.mkdir(parents=True, exist_ok=True)

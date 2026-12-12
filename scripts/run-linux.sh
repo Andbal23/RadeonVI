@@ -7,18 +7,32 @@ usage() {
     cat <<'EOF'
 Usage: scripts/run-linux.sh [options] [-- extra vodka.exe args]
 
-  --4k | --1440p      output resolution (default 4K, or LARP_RESOLUTION)
+  --4k | --1440p      output resolution (default: tier-based, or LARP_RESOLUTION)
   --hdr | --sdr       Wayland HDR10 on/off (default: on under Wayland)
   --hud               MangoHud overlay (F9 toggles it)
   --card-times        LARP_CARD_TIMES=1 (GPU zone timings)
   --log PATH          log file (default /tmp/vodka_amd_play.log)
-  --check             readiness report (Proton, prefix, vkd3d-proton, GPU); does not launch
+  --check             readiness report (Proton, prefix, vkd3d-proton, GPU, FSR 4); does not launch
+  --detect            one-line machine-parseable hardware/tier/FSR4 summary; does not launch
   --print-env         print the environment the game would get; does not launch
   -h, --help          this help
 
 Settings come from linux.env (see linux.env.example) and the environment.
 EOF
 }
+
+# Pin XDG directories inside Flatpak if unset
+if [[ -f /.flatpak-info ]]; then
+    export XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+    export XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+    export XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+fi
+
+# Source hardware-tier detection and FSR 4 helpers
+# shellcheck source=lib/hwdetect.sh
+source "$root/scripts/lib/hwdetect.sh"
+# shellcheck source=lib/fsr4.sh
+source "$root/scripts/lib/fsr4.sh"
 
 # Optional persistent user env (never tracked in git)
 config_files=()
@@ -31,7 +45,7 @@ for cfg in "${XDG_CONFIG_HOME:-$HOME/.config}/vodka-linux-amd/linux.env" "$root/
 done
 
 mode="run"
-res_mode="4k"
+res_mode=""
 hdr_flag=""
 hud_flag="${VODKA_HUD:-}"
 log_file="/tmp/vodka_amd_play.log"
@@ -46,6 +60,7 @@ while [[ $# -gt 0 ]]; do
         --hud) hud_flag="1"; shift ;;
         --log) log_file="${2:?--log requires a path}"; shift 2 ;;
         --check) mode="check"; shift ;;
+        --detect) mode="detect"; shift ;;
         --print-env) mode="print-env"; shift ;;
         -h|--help) usage; exit 0 ;;
         *) extra_args+=("$1"); shift ;;
@@ -69,6 +84,8 @@ fail_or_report() {
     local label="$1" message="$2"
     if [[ "$mode" == "check" ]]; then
         check_line fail "$label" "$message"
+    elif [[ "$mode" == "detect" ]]; then
+        :
     elif [[ "$mode" == "print-env" ]]; then
         echo "warning: $message" >&2
     else
@@ -97,12 +114,14 @@ if [[ "$mode" == "check" ]]; then
     fi
 fi
 
-if [[ -z "${LARP_RESOLUTION:-}" ]]; then
-    if [[ "$res_mode" == "1440p" ]]; then
-        export LARP_RESOLUTION="2560x1440"
-    else
-        export LARP_RESOLUTION="3840x2160"
-    fi
+# Detect hardware & apply tier defaults (${VAR:-tier} so explicit settings win)
+hw_detect
+hw_apply_defaults
+
+if [[ "$res_mode" == "4k" ]]; then
+    export LARP_RESOLUTION="3840x2160"
+elif [[ "$res_mode" == "1440p" ]]; then
+    export LARP_RESOLUTION="2560x1440"
 fi
 
 # Locate vodka.exe (dist layout beside script, or cargo target)
@@ -145,49 +164,11 @@ proton_name() {
     printf '%s\n' "${name:-$(basename "$1")}"
 }
 
-# Locate Proton: the newest GE-Proton by version (sort -V, not the first
-# glob match, so GE-Proton11-17 wins over GE-Proton11-9 and GE-Proton10-x),
-# then Proton - Experimental, then the newest other compatibility tool.
+# Locate Proton via hw_find_proton (sort -Vr, Flatpak/system/libraryfolders.vdf, skips GE-Proton11 < 11-16)
 proton_auto=0
 if [[ -z "${PROTON_DIR:-}" ]]; then
     proton_auto=1
-    declare -A proton_seen=()
-    ge_list=()
-    other_list=()
-    for tools in \
-        "${XDG_DATA_HOME:-$HOME/.local/share}/Steam/compatibilitytools.d" \
-        "$HOME/.local/share/Steam/compatibilitytools.d" \
-        "$HOME/.steam/root/compatibilitytools.d" \
-        "$HOME/.steam/steam/compatibilitytools.d"; do
-        for cand in "$tools"/*; do
-            [[ -x "$cand/files/bin/wine" ]] || continue
-            real="$(readlink -f "$cand")"
-            [[ -n "${proton_seen[$real]:-}" ]] && continue
-            proton_seen[$real]=1
-            name="$(proton_name "$cand")"
-            if [[ "$name" == GE-Proton* ]]; then
-                ge_list+=("$name"$'\t'"$cand")
-            else
-                other_list+=("$name"$'\t'"$cand")
-            fi
-        done
-    done
-    pick_newest() { sort -t $'\t' -k1,1V | tail -n 1 | cut -f 2-; }
-    if [[ ${#ge_list[@]} -gt 0 ]]; then
-        PROTON_DIR="$(printf '%s\n' "${ge_list[@]}" | pick_newest)"
-    else
-        for cand in \
-            "${XDG_DATA_HOME:-$HOME/.local/share}/Steam/steamapps/common/Proton - Experimental" \
-            "$HOME/.steam/root/steamapps/common/Proton - Experimental"; do
-            if [[ -x "$cand/files/bin/wine" ]]; then
-                PROTON_DIR="$cand"
-                break
-            fi
-        done
-        if [[ -z "${PROTON_DIR:-}" && ${#other_list[@]} -gt 0 ]]; then
-            PROTON_DIR="$(printf '%s\n' "${other_list[@]}" | pick_newest)"
-        fi
-    fi
+    PROTON_DIR="$(hw_find_proton || true)"
 fi
 wine_bin="${PROTON_DIR:+$PROTON_DIR/files/bin/wine}"
 if [[ -z "$wine_bin" || ! -x "$wine_bin" ]]; then
@@ -238,12 +219,16 @@ fi
 if [[ -n "${RADV_EXPERIMENTAL:-}" ]]; then
     export RADV_EXPERIMENTAL
 fi
-export radv_disable_dcc_stores="${radv_disable_dcc_stores:-true}"
-export MESA_SHADER_CACHE_MAX_SIZE="${MESA_SHADER_CACHE_MAX_SIZE:-32G}"
 export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.pthread.rseq=0}"
 export WINEFSYNC="${WINEFSYNC:-1}"
-export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-0}"
 export SDL_JOYSTICK_DISABLE_UDEV="${SDL_JOYSTICK_DISABLE_UDEV:-1}"
+
+# Resolve FSR 4 mode & provider (sets LARP_FSR_VERSION, LARP_FSR_FG_VERSION=3.1, amdxc_ovr, unsets watermarks/PROTON_FSR4_UPGRADE)
+if [[ "$mode" != "run" ]]; then
+    FSR4_DRY_RUN=1 fsr4_resolve
+else
+    fsr4_resolve
+fi
 
 # Do NOT set RADV_DEBUG=nosmemmitigation here: VODKA allocates VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
 # reserved buffers (RT structures, positions pool, streamed geometry), so disabling RADV's null-PRT SMEM
@@ -334,12 +319,14 @@ fi
 if [[ "$vkd3d_custom" == "1" ]]; then
     vkd3d_cfg="$vkd3d_cfg,memory_allocator_skip_image_heap_clear"
 fi
-dll_overrides="d3d12=n;d3d12core=n;dxgi=n,b;d3dcompiler_47=n,b;amdxc64=d;winemenubuilder.exe=d"
+dll_overrides="d3d12=n;d3d12core=n;dxgi=n,b;d3dcompiler_47=n,b;${amdxc_ovr};winemenubuilder.exe=d"
 
-# Native Wayland HDR10 (winewayland.drv + VkLayer_GE_hdr_colorspace)
+# Native Wayland HDR10 (winewayland.drv + VkLayer_GE_hdr_colorspace); skipped under gamescope
 wayland_drv="$PROTON_DIR/files/lib/wine/x86_64-windows/winewayland.drv"
 hdr_layer_dir="$PROTON_DIR/files/share/hdr-colorspace/explicit_layer.d"
-if [[ -n "$hdr_flag" ]]; then
+if [[ "$HW_GAMESCOPE" == "1" ]]; then
+    want_hdr="0"
+elif [[ -n "$hdr_flag" ]]; then
     want_hdr="$hdr_flag"
 elif [[ -n "${LARP_HDR:-}" ]]; then
     want_hdr="$LARP_HDR"
@@ -349,7 +336,10 @@ else
     want_hdr="0"
 fi
 display_desc="x11 (SDR)"
-if [[ "$want_hdr" == "1" && -n "${WAYLAND_DISPLAY:-}" && -f "$wayland_drv" ]]; then
+if [[ "$HW_GAMESCOPE" == "1" ]]; then
+    display_desc="gamescope"
+    export LARP_HDR="${LARP_HDR:-0}"
+elif [[ "$want_hdr" == "1" && -n "${WAYLAND_DISPLAY:-}" && -f "$wayland_drv" ]]; then
     export WINE_GRAPHICS_DRIVER=wayland
     export WINE_USE_EGL=1
     export WINE_DISABLE_FULLSCREEN_HACK=1
@@ -445,10 +435,8 @@ if [[ -z "${LARP_SDL_PATH:-}" && -f "$runtime_dir/SDL3.dll" ]]; then
     export LARP_SDL_PATH="Z:${runtime_dir//\//\\}"
 fi
 
-# AMD RDNA 2 + Linux VODKA tuning
+# AMD + Linux VODKA tuning (tier-independent defaults; tier defaults set by hw_apply_defaults)
 export LARP_AGILITY="${LARP_AGILITY:-0}"
-export LARP_FSR_VERSION="${LARP_FSR_VERSION:-3.1}"
-export LARP_FSR_FG_VERSION="${LARP_FSR_FG_VERSION:-3.1}"
 export LARP_SEPARATE_UI_4K="${LARP_SEPARATE_UI_4K:-1}"
 export LARP_VSYNC="${LARP_VSYNC:-0}"
 export LARP_NO_TEARING="${LARP_NO_TEARING:-1}"
@@ -456,8 +444,7 @@ export LARP_OPT_FEED_UNLOCKED="${LARP_OPT_FEED_UNLOCKED:-0}"
 export LARP_HEAP_GAP="${LARP_HEAP_GAP:-4096}"
 export LARP_ASYNC_COMPUTE="${LARP_ASYNC_COMPUTE:-1}"
 export LARP_AMD_GRAPHICS_REPLACE="${LARP_AMD_GRAPHICS_REPLACE:-1}"
-export LARP_MIP_BIAS="${LARP_MIP_BIAS:-auto-soft}"
-export LARP_RT_FAST_TRACE="${LARP_RT_FAST_TRACE:-all}"
+export LARP_MIP_BIAS="${LARP_MIP_BIAS:-off}"
 export LARP_WEATHER_FIX="${LARP_WEATHER_FIX:-1}"
 export LARP_NO_LIVE_QUADS="${LARP_NO_LIVE_QUADS:-0}"
 export LARP_DEFER_LISTS="${LARP_DEFER_LISTS:-1}"
@@ -478,50 +465,24 @@ case "${LARP_FED_REBAR:-}" in
 esac
 unset LARP_FED_REBAR
 export LARP_HEAP_DIRECT="${LARP_HEAP_DIRECT:-1}"
-# Streaming-pressure texture thinning (cardmem, LarpCity #5691) drops far and
-# middle streamed textures below the title's mip choice whenever the card is
-# past its target, a visible cut at 4K. Off for PortWatch runs; `pool` keeps
-# only the refusal-storm relief, `on` is upstream's behaviour.
-export LARP_STREAM_THIN="${LARP_STREAM_THIN:-off}"
 # Some boot movies must complete before the title can open its main menu.
 export LARP_SKIP_INTRO="${LARP_SKIP_INTRO:-off}"
-export LARP_ALIAS_SHARE="${LARP_ALIAS_SHARE:-1}"
-export LARP_TEX_BLOCK_MB="${LARP_TEX_BLOCK_MB:-32}"
-export LARP_KEPT_MIPS_MB="${LARP_KEPT_MIPS_MB:-256}"
 export LARP_DRIVER_CACHE_TRIM="${LARP_DRIVER_CACHE_TRIM:-0}"
 export LARP_OPT_RELEASE_HELD="${LARP_OPT_RELEASE_HELD:-1}"
 export LARP_GUARD_HOT="${LARP_GUARD_HOT:-40}"
-export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-10}"
-export LARP_PIPELINE_WORKERS="${LARP_PIPELINE_WORKERS:-12}"
-export LARP_IN_WORLD_PIPELINE_WORKERS="${LARP_IN_WORLD_PIPELINE_WORKERS:-3}"
+export LARP_CONSOLE="${LARP_CONSOLE:-series-x}"
 
-# The first AMD card's sysfs device folder (mem_info_* there).
-amd_card=""
-for dev in /sys/class/drm/card*/device; do
-    if [[ -r "$dev/vendor" && "$(<"$dev/vendor")" == "0x1002" && -r "$dev/mem_info_vram_total" ]]; then
-        amd_card="$dev"
+amd_card="$HW_GPU_DEV"
+card_budget_mb="${LARP_CARD_BUDGET_MB:-}"
+budget_args=()
+has_card_budget=0
+for arg in "${extra_args[@]}"; do
+    if [[ "$arg" == "--card-budget" || "$arg" == --card-budget=* ]]; then
+        has_card_budget=1
         break
     fi
 done
-
-# Auto-detect dedicated VRAM headroom so VODKA trims caches before spilling into shared RAM
-card_budget_mb="${LARP_CARD_BUDGET_MB:-}"
-if [[ -z "$card_budget_mb" ]]; then
-    for vram_file in /sys/class/drm/card*/device/mem_info_vram_total; do
-        if [[ -r "$vram_file" ]]; then
-            vram_bytes="$(<"$vram_file")"
-            if [[ "$vram_bytes" =~ ^[0-9]+$ ]] && (( vram_bytes > 0 )); then
-                vram_mb=$((vram_bytes / 1048576))
-                if (( vram_mb >= 12288 )); then
-                    card_budget_mb=$((vram_mb - 3072))
-                fi
-                break
-            fi
-        fi
-    done
-fi
-budget_args=()
-if [[ -n "$card_budget_mb" && "$card_budget_mb" != "0" ]]; then
+if (( has_card_budget == 0 )) && [[ -n "$card_budget_mb" && "$card_budget_mb" != "0" ]]; then
     budget_args=(--card-budget "$card_budget_mb")
 fi
 
@@ -574,6 +535,14 @@ mesa_version() {
     fi
     printf '%s\n' "${v:-unknown (install vulkan-tools for vulkaninfo)}"
 }
+
+if [[ "$mode" == "detect" ]]; then
+    printf 'tier=%s gen=%s gc=%s apu=%s pci=%s did=%s vram_mb=%s rebar=%s ram_mb=%s mesa=%s os=%s flatpak=%s gamescope=%s fsr4=%s provider=%s card_budget_mb=%s res=%s\n' \
+        "$HW_TIER" "$HW_GPU_GEN" "$HW_GPU_GC" "$HW_GPU_IS_APU" "${HW_GPU_PCI:-none}" "${HW_GPU_DID:-none}" \
+        "$HW_GPU_VRAM_MB" "$HW_GPU_REBAR" "$HW_RAM_MB" "$HW_MESA_SHORT" "$HW_OS" "$HW_FLATPAK" "$HW_GAMESCOPE" \
+        "$FSR4_MODE" "$FSR4_PROVIDER" "${card_budget_mb:-0}" "$LARP_RESOLUTION"
+    exit 0
+fi
 
 if [[ "$mode" == "check" ]]; then
     # Prefix
@@ -676,9 +645,9 @@ if [[ "$mode" == "check" ]]; then
 fi
 
 if [[ "$mode" == "print-env" ]]; then
-    env | grep -E '^(WINE|STEAM_COMPAT_|VKD3D_|DXVK_|RADV_|radv_|MESA_|AMD_|VK_|LARP_|GLIBC_TUNABLES=|LD_LIBRARY_PATH=|PROTON_|SDL_|DISABLE_LSFG|MANGOHUD|WAYLANDDRV_)' | LC_ALL=C sort
+    env | grep -E '^(WINE|STEAM_COMPAT_|VKD3D_|DXVK_|RADV_|radv_|MESA_|AMD_|VK_|LARP_|GLIBC_TUNABLES=|LD_LIBRARY_PATH=|PROTON_|SDL_|DISABLE_LSFG|MANGOHUD|WAYLANDDRV_|FSR4_|MLFG_|DXIL_SPIRV_CONFIG=)' | LC_ALL=C sort
     printf 'COMMAND='
-    printf '%q ' "${launch_prefix[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console series-x "${budget_args[@]}" "${extra_args[@]}"
+    printf '%q ' "${launch_prefix[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console "$LARP_CONSOLE" "${budget_args[@]}" "${extra_args[@]}"
     printf '\n'
     exit 0
 fi
@@ -717,6 +686,8 @@ echo "    Proton:      $proton_desc"
 echo "    Display:     $display_desc"
 echo "    Mesa ICD:    ${VK_DRIVER_FILES:-system} (RADV_DEBUG=${RADV_DEBUG:-default})"
 echo "    vkd3d:       vkd3d-proton $vkd3d_version from $vkd3d_from ($VKD3D_CONFIG)"
+echo "    $HW_TIER_BANNER"
+echo "    FSR 4:       $FSR4_BANNER ($amdxc_ovr)"
 echo "    Card budget: ${card_budget_mb:-auto} MB | Async compute: $LARP_ASYNC_COMPUTE | Mip bias: $LARP_MIP_BIAS | RT fast trace: $LARP_RT_FAST_TRACE"
 echo "    OS Stack:    prefix='${launch_prefix[*]:-none}' | CPU governor=${cpu_gov:-unknown}"
 if [[ -n "$proton_warning" ]]; then
@@ -728,13 +699,16 @@ fi
 if [[ ! -f "$sys32/d3dcompiler_47.dll" ]] || dll_is_wine_builtin "$sys32/d3dcompiler_47.dll"; then
     echo "    Warning:     d3dcompiler_47 is Wine's builtin: host ray tracing turns off; see README-LINUX-AMD.md (Troubleshooting) for a native one"
 fi
-if [[ "$cpu_gov" == "powersave" ]]; then
+if [[ "$cpu_gov" == "powersave" ]] && ! grep -q "amd-pstate-epp" /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver 2>/dev/null; then
     echo "    Tip: CPU governor is 'powersave'; add your user to the 'gamemode' group for max 1%/0.1% lows."
 fi
-if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1 && [[ ! -e /usr/lib32/libgamemodeauto.so.0 ]]; then
-    echo "    Tip: install 'lib32-gamemode' to silence 32-bit Wine LD_PRELOAD warnings."
+if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1 && [[ ! -e /usr/lib32/libgamemodeauto.so.0 && ! -e /usr/lib/libgamemodeauto.so.0 ]]; then
+    echo "    Tip: install 32-bit gamemode ('lib32-gamemode' on Arch, 'gamemode.i686' on Fedora) to silence 32-bit Wine LD_PRELOAD warnings."
 fi
 echo "    Log:         $log_file"
 
-: > "$log_file"
-exec "${launch_prefix[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console series-x "${budget_args[@]}" "${extra_args[@]}" >"$log_file" 2>&1
+{
+    printf '%s\n' "$FSR4_LOG_HEADER"
+    printf '%s\n' "$HW_TIER_BANNER"
+} > "$log_file"
+exec "${launch_prefix[@]}" "$wine_bin" "$vodka_exe" run "$game_win" --execute --console "$LARP_CONSOLE" "${budget_args[@]}" "${extra_args[@]}" >>"$log_file" 2>&1

@@ -48,6 +48,11 @@ mip_sum=$(grep "LARP_MIP_BIAS:.*samplers;" "$log_file" | tail -n1 || true)
 echo "    Mip Bias:    ${mip_line:-not found}"
 if [[ -n "$mip_sum" ]]; then
     echo "    Mip Summary: $mip_sum"
+    if grep -qE "<-1:[[:space:]]*[1-9]" <<<"$mip_sum"; then
+        echo "    Title Bias:  active (<-1 bucket populated)"
+    elif grep -q "title's own biases" <<<"$mip_sum"; then
+        echo "    Title Bias:  histogram logged (no <-1 entries)"
+    fi
 fi
 
 untrans_count=$(grep -c "shader: does not translate" "$log_file" || true)
@@ -56,6 +61,24 @@ echo "    Untranslated Shaders: $untrans_count | Quad-Mask Missing: $quad_miss"
 
 fsr_line=$(grep "FSR: the title's upscaler context made" "$log_file" | tail -n1 || true)
 echo "    FSR Upscale: ${fsr_line:-not found}"
+fsr_hdr=$(grep -E "^run-linux: fsr4=" "$log_file" | tail -n1 || true)
+fsr_req=""
+if [[ "$fsr_hdr" =~ fsr4=([^[:space:]]+) ]]; then
+    fsr_req="${BASH_REMATCH[1]}"
+fi
+fsr_runs=""
+if [[ "$fsr_line" =~ runs=\"([^\"]+)\" ]]; then
+    fsr_runs="${BASH_REMATCH[1]}"
+elif [[ "$fsr_line" =~ runs=([^[:space:]]+) ]]; then
+    fsr_runs="${BASH_REMATCH[1]}"
+fi
+if [[ -n "$fsr_runs" || -n "$fsr_req" ]]; then
+    echo "    FSR Runs:    ${fsr_runs:-unknown} (requested: ${fsr_req:-unset})"
+fi
+if [[ -n "$fsr_req" && "$fsr_req" != "off" && -n "$fsr_runs" && "$fsr_runs" != 4.* ]]; then
+    echo "    CRITICAL: FSR 4 requested ($fsr_req) but $fsr_runs runs"
+    err_count=$((err_count + 1))
+fi
 fsr_time=$(grep -Eo 'layer: FSR upscale [0-9.]+' "$log_file" | tail -n1 || true)
 echo "    FSR GPU:     ${fsr_time:+${fsr_time#layer: FSR upscale } ms/frame}"
 

@@ -23,6 +23,9 @@ node_modules/
 /D3D12/
 /dlss/
 /fsr/
+fsr/
+amdxcffx64*.dll
+amdxcffx64*.xz
 /streamline/
 /sdl3-license.txt
 /.cache/

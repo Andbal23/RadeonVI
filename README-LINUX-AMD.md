@@ -81,7 +81,42 @@ Single-run tuning checks kept the existing defaults. `RADV_EXPERIMENTAL=transfer
 
 ### Linux Defaults and Diagnostic Switches (`v0.6.3` base)
 
-`scripts/run-linux.sh` sets each value below only when the variable is not already set. Override one with `VAR=value ./scripts/run-linux.sh ...`.
+`scripts/run-linux.sh` sources `scripts/lib/hwdetect.sh` and `scripts/lib/fsr4.sh` and sets each value below only when the variable is not already set (`${VAR:-tier}`). Override one with `VAR=value ./scripts/run-linux.sh ...`.
+
+#### Hardware Tiers (`scripts/lib/hwdetect.sh`)
+
+`hwdetect.sh` picks the AMD GPU with the largest VRAM (preferring dGPUs, override with `LARP_GPU_PCI`, exports `MESA_VK_DEVICE_SELECT=1002:<did>`), reads GC `major.minor.revision` from `ip_discovery` (override with `LARP_GPU_GC`), detects APUs (including `0x164e` Raphael iGPU, which is never treated as RDNA2 dGPU), ReBAR, RAM, Mesa, OS/Flatpak/gamescope, and assigns a tier (`LARP_HW_TIER=t1|t2|t3`):
+
+- **T1:** dGPU with `>= 15360 MiB` VRAM and `>= 24 GiB` RAM
+- **T2:** smaller dGPU or `16 GiB` RAM
+- **T3:** APU (or handheld)
+
+| Setting | T1 | T2 | T3 |
+| :--- | :--- | :--- | :--- |
+| `--card-budget` | `vram - clamp(vram/10, 1024, 2048)` | same formula | `min(system, MemTotal + carve - 12288)`, floor `6144` |
+| `LARP_STREAM_THIN` | `off` | `pool` | `on` |
+| `LARP_KEPT_MIPS_MB` | unset (Rust `512`) | `256` | `128` |
+| `LARP_ALIAS_SHARE` | unset | `1` | `1` |
+| `LARP_TEX_BLOCK_MB` | unset (`64`) | `32` | `32` |
+| `LARP_WINDOW_MAPPED_MB` | unset | `1024` | `512` |
+| `LARP_DSTORAGE_WORKERS` | `10` if `nproc >= 16` and `RAM >= 31 GiB`, else unset | unset | `4` |
+| `LARP_IN_WORLD_PIPELINE_WORKERS` | unset | unset | `1` |
+| `LARP_RT_FAST_TRACE` | `all` on RDNA2, `top` on RDNA3/4 | `top` | `top` |
+| `radv_disable_dcc_stores` | `true` on RDNA2 | `true` | unset |
+| Resolution default | `3840x2160` (`--4k` forces 4K) | `2560x1440` | `1920x1080` (`1280x800` handheld) |
+| `MESA_SHADER_CACHE_MAX_SIZE` | `32G` | `32G` | `16G` |
+| `LARP_DSTORAGE_CACHE_GB` | `min(64, free/4)` | `min(64, free/4)` | `min(64, free/4)` |
+
+On RDNA2 dGPUs (`gc 10.3.*`), `hwdetect.sh` also enables `LARP_RT_COPY_SRV=1` and (on Mesa `>= 26.3`) `LARP_BARRIER_PFP_SYNC=1`.
+
+#### FSR 4 Contract & Provisioning (`scripts/lib/fsr4.sh`)
+
+- `LARP_FSR4=off|auto|int8|int8_lite|int8_rdna2|fp8` (default `auto`: `fp8` on RDNA4, `int8` on RDNA3 dGPU, `off` on APUs, RDNA2, and non-AMD; `fp8` on non-RDNA4 requires `LARP_FSR4_FORCE=1`).
+- `LARP_FSR4_PROVIDER=sdk|driver` (default `sdk`; `fp8`, `int8_lite`, and `int8_rdna2` force `driver`).
+  - **SDK (`amdxc64=d`):** sets `LARP_FSR_VERSION=4` using the FidelityFX SDK 2.4.0 DLLs fetched by `./scripts/get-runtimes-linux.sh` (GPUOpen `7539ae8b`, SHA-256 verified).
+  - **Driver (`amdxc64=b`):** sets `FSR4_UPGRADE=1`, `FSR4_MODEL=<mode>` (unset for `fp8`), `MLFG_UPGRADE=0`, and `wmma_rdna3_workaround` in `DXIL_SPIRV_CONFIG` on RDNA3/3.5. Requires a Proton `amdxc64.dll` with `UpdateFfxApiProviderEx` + `int8_rdna2` and provisions `amdxcffx64.dll` via `python3 -I scripts/fsr4-provision.py` (protonfixes manifest on `loathingkernel.github.io`, MD5 + pinned SHA-256 `4.1.1`). Falls back to `sdk` `int8` on failure.
+- Frame Generation always stays on `LARP_FSR_FG_VERSION=3.1`. `FSR_WATERMARK` and `FSR_FG_WATERMARK` are always unset.
+- RadeonVI never commits or bundles proprietary AMD binaries; run `./scripts/get-runtimes-linux.sh` or `scripts/fsr4-provision.py` locally.
 
 | Variable | Linux default | Effect |
 | :--- | :--- | :--- |
@@ -153,11 +188,17 @@ The launcher provides 4 tabs:
 # Play 1440p SDR
 ./scripts/run-linux.sh --1440p --sdr
 
-# Readiness report (Proton, prefix, vkd3d-proton, d3dcompiler_47, GPU); launches nothing
+# Readiness report (Proton, prefix, vkd3d-proton, d3dcompiler_47, GPU, FSR 4); launches nothing
 ./scripts/run-linux.sh --check
+
+# One-line machine-parseable hardware/tier/FSR4 summary; launches nothing
+./scripts/run-linux.sh --detect
 
 # Print the environment and command line a launch would use; launches nothing
 ./scripts/run-linux.sh --print-env
+
+# Fetch and SHA-256 verify FidelityFX SDK 2.4.0 DLLs into $VODKA_RUNTIME_DIR/fsr
+./scripts/get-runtimes-linux.sh
 
 # Verify latest log health (0 errors, HDR10, Mip Bias, untranslated shaders)
 ./scripts/verify-log.sh /tmp/vodka_amd_play.log
