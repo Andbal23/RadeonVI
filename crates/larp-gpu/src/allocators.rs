@@ -25,7 +25,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -112,17 +112,57 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// `LARP_ALLOCATOR_FREE_CAP`: the most reset allocators kept free per kind
+/// (read once); one more is let go instead (counted, [`RETIRED`]). An
+/// allocator's memory grows with what is recorded on it and is kept at
+/// its reset: under Wine (vkd3d-proton on RADV) its grown command buffers
+/// stay in memory no pool names, so the allocators a burst of lists made
+/// would hold it for the rest of the run. Default 32 under Wine, else 0:
+/// no cap.
+fn free_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_free_cap(std::env::var("LARP_ALLOCATOR_FREE_CAP").ok().as_deref(), crate::host::on_wine());
+        tracing::info!(cap, "command allocators: the most kept reset and free per kind (LARP_ALLOCATOR_FREE_CAP, 0: no cap)");
+        cap
+    })
+}
+
+fn parse_free_cap(asked: Option<&str>, wine: bool) -> usize {
+    asked.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(if wine { 32 } else { 0 })
+}
+
+/// Whether one more free allocator, with `free` of its kind kept, goes.
+fn over_cap(free: usize, cap: usize) -> bool {
+    cap != 0 && free >= cap
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse,
+/// or lets it go (with its memory) if its kind keeps as many free as
+/// [`free_cap`] allows. (Nothing else can reach it: no thread takes it, no
+/// list is on it.) (Freaky-larp 98825fe.)
 fn free(pooled: Arc<Pooled>) {
+    let kind = pooled.kind;
+    let cap = free_cap();
+    // (Before the reset, which it would waste.)
+    if over_cap(FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].len(), cap) {
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut free = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if over_cap(free[kind].len(), cap) {
+        // Another filled the kind meanwhile; dropped outside the lock.
+        drop(free);
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
+    free[kind].push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -139,7 +179,26 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 
 #[cfg(test)]
 mod tests {
-    use super::drain_preserving_capacity;
+    use super::{drain_preserving_capacity, over_cap, parse_free_cap};
+
+    #[test]
+    fn the_free_cap_is_32_under_wine_unless_asked() {
+        assert_eq!(parse_free_cap(None, true), 32);
+        assert_eq!(parse_free_cap(None, false), 0);
+        assert_eq!(parse_free_cap(Some("0"), true), 0);
+        assert_eq!(parse_free_cap(Some(" 8 "), false), 8);
+        assert_eq!(parse_free_cap(Some("few"), true), 32);
+    }
+
+    #[test]
+    fn a_kind_keeps_free_allocators_up_to_the_cap() {
+        assert!(!over_cap(0, 32));
+        assert!(!over_cap(31, 32));
+        assert!(over_cap(32, 32));
+        assert!(over_cap(40, 32));
+        // No cap: every one is kept.
+        assert!(!over_cap(10_000, 0));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -287,11 +346,13 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const RETIRED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and allocators let go over the free
+/// cap ([`free_cap`]).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -315,7 +376,8 @@ pub(crate) fn sent_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, retired] =
+        [USED, RESET, LISTS, SKIPPED, RETIRED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -326,12 +388,14 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {:.2} let go over the free cap ({retired} since the last line); \
+         host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        retired as f64 / frames,
         skipped as f64 / frames,
     );
 }

@@ -8025,10 +8025,15 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
-        let ops = crate::mips::take();
+        // Under Wine a frame records at most `LARP_MIPS_BUDGET_US` of the
+        // handles' copies; the rest waits for the next frame's submissions
+        // (freaky-larp's MIPS_FRAME budget).
+        let Some(mut pace) = crate::mips::Pace::start() else { return };
+        let mut ops = crate::mips::take();
         if ops.is_empty() {
             return;
         }
+        pace.taken(ops.len());
         let _zone = larp_tracy::zone!("mips: the handles' copies");
         crate::mips::prepare_burst(&ops);
         struct Seen {
@@ -8078,6 +8083,9 @@ impl Host {
             Copy { op_idx: usize, from: usize, into: usize },
         }
         let mut resolved: Vec<ResolvedOp> = Vec::with_capacity(ops.len());
+        // The ops recorded: those before `cut` (a handle's exchange past
+        // the budget, `crate::mips::Pace::cut_after`).
+        let mut cut = ops.len();
         for (op_idx, op) in ops.iter().enumerate() {
             match op {
                 Op::Upload { into, buffer, .. } => {
@@ -8105,6 +8113,10 @@ impl Host {
                     let _ = find(&mut seen, &mut seen_idx, hosted);
                     shows.push((*handle, hosted.clone()));
                 }
+            }
+            if pace.cut_after(&ops, op_idx) {
+                cut = op_idx + 1;
+                break;
             }
         }
         // SAFETY: the list's last submission finished; live textures and
@@ -8285,6 +8297,10 @@ impl Host {
             crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
         }
         keep_small(number, (lease, list), Vec::new());
+        // The ops past the cut, untouched, ahead of any queued since.
+        if cut < ops.len() {
+            crate::mips::put_back(ops.split_off(cut));
+        }
         // Until this submission has finished (it is counted started).
         // Each arena buffer once: uploads share them (larpcity/larp#5399).
         retire_unique_upload_buffers(buffers);
@@ -8310,6 +8326,7 @@ impl Host {
         for slot in slots {
             crate::descriptor::remake(slot, crate::descriptor::host::By::Drain);
         }
+        pace.done();
     }
 
     /// Ahead of submission `number`'s lists: the uploads of

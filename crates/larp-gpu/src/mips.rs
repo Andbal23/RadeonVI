@@ -230,7 +230,10 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicU64, AtomicUsize,
+    Ordering::{AcqRel, Relaxed, Release},
+};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -666,13 +669,164 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+/// Something may be in [`OPS`]: set under its lock after ops go in, taken
+/// by [`take`] before it locks, so a submission with nothing queued does
+/// not lock it. (An op queued between the two goes to the next
+/// submission, which finds the flag set.)
+static OPS_NONEMPTY: AtomicBool = AtomicBool::new(false);
+
+/// `ops` onto the queue, held locked by the caller.
+fn publish(queued: &mut Vec<Op>, ops: impl IntoIterator<Item = Op>) {
+    let before = queued.len();
+    queued.extend(ops);
+    if queued.len() > before {
+        OPS_NONEMPTY.store(true, Release);
+    }
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    publish(&mut OPS.lock().unwrap_or_else(|e| e.into_inner()), ops);
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
+    if !OPS_NONEMPTY.swap(false, AcqRel) {
+        return Vec::new();
+    }
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Ops a submission took and did not record (`Host::mips_send`, over its
+/// budget, [`Pace`]): back ahead of any queued since, in their order, for
+/// the next.
+pub(crate) fn put_back(rest: Vec<Op>) {
+    if rest.is_empty() {
+        return;
+    }
+    PUT_BACK[0].fetch_add(1, Relaxed);
+    PUT_BACK[1].fetch_add(rest.len() as u64, Relaxed);
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    prepend(&mut queued, rest);
+    OPS_NONEMPTY.store(true, Release);
+}
+
+/// `rest` ahead of `queued`, each in its order.
+fn prepend<T>(queued: &mut Vec<T>, mut rest: Vec<T>) {
+    rest.append(queued);
+    *queued = rest;
+}
+
+/// Since the last line: submissions that put ops back, and the ops.
+static PUT_BACK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Queued ops past which a frame's budget doubles (a backlog: a load).
+const BACKLOG_OPS: usize = 512;
+
+/// `LARP_MIPS_BUDGET_US`: the most microseconds a frame's submissions spend
+/// recording the handles' copies (`Host::mips_send`) before the rest waits
+/// for the next frame; twice that while more than [`BACKLOG_OPS`] wait;
+/// 0: no limit. Default 2500 under Wine, else 0 (read once).
+pub(crate) fn budget_us() -> u64 {
+    static BUDGET: OnceLock<u64> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = parse_budget(std::env::var("LARP_MIPS_BUDGET_US").ok().as_deref(), crate::host::on_wine());
+        tracing::info!(budget_us = budget, "mips: the handles' copies recorded per frame at most (LARP_MIPS_BUDGET_US, 0: no limit)");
+        budget
+    })
+}
+
+fn parse_budget(asked: Option<&str>, wine: bool) -> u64 {
+    asked.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(if wine { 2_500 } else { 0 })
+}
+
+/// A frame's budget with `queued` ops waiting.
+fn frame_budget(base: u64, queued: usize) -> u64 {
+    if queued > BACKLOG_OPS { base.saturating_mul(2) } else { base }
+}
+
+/// The handles' copies' time spent in a frame, for the budget.
+#[derive(Default)]
+struct Spent {
+    frame: u64,
+    us: u64,
+}
+
+impl Spent {
+    /// What frame `frame` has spent so far.
+    fn of(&self, frame: u64) -> u64 {
+        if self.frame == frame { self.us } else { 0 }
+    }
+
+    fn add(&mut self, frame: u64, us: u64) {
+        if self.frame != frame {
+            (self.frame, self.us) = (frame, 0);
+        }
+        self.us = self.us.saturating_add(us);
+    }
+}
+
+static SPENT: Mutex<Spent> = Mutex::new(Spent { frame: 0, us: 0 });
+
+/// One submission's recording of the handles' copies against the frame's
+/// budget ([`budget_us`]): it stops at an op boundary past the budget
+/// ([`Pace::cut_after`]); what it did not record waits for the next
+/// submission ([`put_back`]).
+pub(crate) struct Pace {
+    frame: u64,
+    /// 0: no limit.
+    base: u64,
+    limit: u64,
+    before: u64,
+    began: std::time::Instant,
+}
+
+impl Pace {
+    /// For a submission in this frame: none if the frame's budget is spent
+    /// (nothing is taken then).
+    pub(crate) fn start() -> Option<Pace> {
+        let base = budget_us();
+        let frame = crate::frame::current();
+        let before = if base == 0 { 0 } else { SPENT.lock().unwrap_or_else(|e| e.into_inner()).of(frame) };
+        if base != 0 && before >= base {
+            return None;
+        }
+        Some(Pace { frame, base, limit: base, before, began: std::time::Instant::now() })
+    }
+
+    /// With `queued` ops taken: the frame's budget for them.
+    pub(crate) fn taken(&mut self, queued: usize) {
+        self.limit = frame_budget(self.base, queued);
+    }
+
+    /// Whether the recording stops after op `index` of `ops`: only past
+    /// the budget, and only after a handle's exchange (`Op::Shows`, which
+    /// closes the ops a change queued under one lock, [`exchange`]), so
+    /// that each handle's uploads, copies and exchange go in one
+    /// submission; never after the last op.
+    pub(crate) fn cut_after(&self, ops: &[Op], index: usize) -> bool {
+        cuts(matches!(ops[index], Op::Shows { .. }), index + 1 == ops.len(), || {
+            over(self.limit, self.before, self.began.elapsed().as_micros() as u64)
+        })
+    }
+
+    /// The recording ended: its time counts against the frame's budget.
+    pub(crate) fn done(self) {
+        if self.base != 0 {
+            let us = self.began.elapsed().as_micros() as u64;
+            SPENT.lock().unwrap_or_else(|e| e.into_inner()).add(self.frame, us);
+        }
+    }
+}
+
+/// Whether a recording stops after an op: one that ends a change, not the
+/// last, past the budget.
+fn cuts(ends_change: bool, last: bool, over: impl FnOnce() -> bool) -> bool {
+    ends_change && !last && over()
+}
+
+/// Whether `before` + `now` microseconds are past `limit` (0: none).
+fn over(limit: u64, before: u64, now: u64) -> bool {
+    limit != 0 && before.saturating_add(now) >= limit
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1868,7 +2022,7 @@ fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    publish(&mut queued, ops);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2132,15 +2286,38 @@ pub(crate) fn kept_bytes() -> u64 {
 /// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
+///
+/// The handles' lock is only tried: while a streaming thread holds it the
+/// look waits for the next submission (of this frame or a later one)
+/// rather than holding the submission up (freaky-larp).
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    let Some(mut guard) = lock_if_free(&MIPS) else { return };
+    // Marked under the lock, so a frame looks once.
+    if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
+    // (No handle yet: nothing kept.)
+    if let Some(m) = guard.as_mut() {
+        m.store.trim();
+    }
+    drop(guard);
     if compact_enabled() {
         check_compaction();
+    }
+}
+
+/// `lock`, if no thread holds it now (a poisoned lock is taken, as
+/// [`with_mips`] does).
+fn lock_if_free<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
@@ -2580,7 +2757,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 // The entry and the inline detile's ops publish together.
                 let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
                 crate::texevents::handle_shows(handle, key, 0, shape, hosted.clone());
-                queued.extend(upload.into_iter().chain([Op::Shows { handle, hosted }]));
+                publish(&mut queued, upload.into_iter().chain([Op::Shows { handle, hosted }]));
             }
         }
         handle
@@ -3570,8 +3747,16 @@ pub(crate) fn line(frames: f64) {
             );
         }
     }
-    #[cfg(not(feature = "diagnostics"))]
-    let _ = frames;
+    let [deferred, ops] = [&PUT_BACK[0], &PUT_BACK[1]].map(|n| n.swap(0, Relaxed));
+    if deferred > 0 {
+        tracing::debug!(
+            "mip handles' copies past the frame's budget (LARP_MIPS_BUDGET_US {} us) per frame: submissions that left ops \
+             to the next {:.2}, ops left {:.1}",
+            budget_us(),
+            deferred as f64 / frames,
+            ops as f64 / frames,
+        );
+    }
     // Said when a count moved since the line last said them: the counts
     // only rise, so their sum tells.
     static SAID: AtomicU64 = AtomicU64::new(0);
@@ -3700,5 +3885,115 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use super::lock_if_free;
+
+    #[test]
+    fn a_held_lock_defers_the_look_and_a_free_one_takes_it() {
+        let lock = Arc::new(Mutex::new(Some(0u32)));
+        let (held, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let holder = {
+            let (lock, held, release) = (lock.clone(), held.clone(), release.clone());
+            std::thread::spawn(move || {
+                let _guard = lock.lock().unwrap();
+                held.wait();
+                release.wait();
+            })
+        };
+        held.wait();
+        assert!(lock_if_free(&lock).is_none());
+        release.wait();
+        holder.join().unwrap();
+        *lock_if_free(&lock).expect("free now") = Some(1);
+        assert_eq!(*lock.lock().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_taken() {
+        let lock = Arc::new(Mutex::new(Some(5u32)));
+        let poisoner = lock.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poisons the lock");
+        })
+        .join();
+        assert!(lock.is_poisoned());
+        *lock_if_free(&lock).expect("poisoned, not held") = Some(6);
+        assert_eq!(*lock.lock().unwrap_or_else(|e| e.into_inner()), Some(6));
+    }
+}
+
+#[cfg(test)]
+mod pace_tests {
+    use super::{BACKLOG_OPS, Spent, cuts, frame_budget, over, parse_budget, prepend};
+
+    #[test]
+    fn ops_put_back_go_ahead_of_those_queued_since_in_order() {
+        let mut queued = vec![4, 5];
+        prepend(&mut queued, vec![1, 2, 3]);
+        assert_eq!(queued, [1, 2, 3, 4, 5]);
+        prepend(&mut queued, Vec::new());
+        assert_eq!(queued, [1, 2, 3, 4, 5]);
+        let mut empty = Vec::new();
+        prepend(&mut empty, vec![9]);
+        assert_eq!(empty, [9]);
+    }
+
+    /// A recording stops only after a change's exchange, past the budget,
+    /// with ops after it: so the cut point, over ops whose exchanges are
+    /// marked, is the first exchange reached past the budget.
+    #[test]
+    fn a_recording_stops_only_after_an_exchange_past_the_budget() {
+        let cut_point = |ends: &[bool], over_from: usize| {
+            (0..ends.len()).find(|&i| cuts(ends[i], i + 1 == ends.len(), || i >= over_from)).map_or(ends.len(), |i| i + 1)
+        };
+        // upload, upload, shows | upload, shows | upload
+        let ends = [false, false, true, false, true, false];
+        assert_eq!(cut_point(&ends, 0), 3);
+        assert_eq!(cut_point(&ends, 3), 5);
+        assert_eq!(cut_point(&ends, 5), 6);
+        assert_eq!(cut_point(&ends, usize::MAX), 6);
+        // No exchange: everything goes.
+        assert_eq!(cut_point(&[false, false], 0), 2);
+        // The last op ends a change: nothing is left over.
+        assert_eq!(cut_point(&[false, true], 0), 2);
+        assert!(!cuts(true, false, || false));
+    }
+
+    #[test]
+    fn the_budget_is_on_under_wine_unless_asked() {
+        assert_eq!(parse_budget(None, true), 2_500);
+        assert_eq!(parse_budget(None, false), 0);
+        assert_eq!(parse_budget(Some("0"), true), 0);
+        assert_eq!(parse_budget(Some(" 4000 "), false), 4_000);
+        assert_eq!(parse_budget(Some("lots"), true), 2_500);
+    }
+
+    #[test]
+    fn a_backlog_doubles_the_budget_and_none_stays_none() {
+        assert_eq!(frame_budget(2_500, BACKLOG_OPS), 2_500);
+        assert_eq!(frame_budget(2_500, BACKLOG_OPS + 1), 5_000);
+        assert_eq!(frame_budget(0, 10_000), 0);
+        assert!(!over(0, u64::MAX, u64::MAX));
+        assert!(!over(2_500, 1_000, 1_499));
+        assert!(over(2_500, 1_000, 1_500));
+    }
+
+    #[test]
+    fn a_frame_s_time_adds_up_and_a_new_frame_starts_at_zero() {
+        let mut spent = Spent::default();
+        spent.add(7, 1_000);
+        spent.add(7, 600);
+        assert_eq!(spent.of(7), 1_600);
+        assert_eq!(spent.of(8), 0);
+        spent.add(8, 300);
+        assert_eq!(spent.of(8), 300);
+        assert_eq!(spent.of(7), 0);
     }
 }
