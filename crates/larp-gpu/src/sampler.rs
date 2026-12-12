@@ -130,7 +130,7 @@ fn level_bias(first: f32, second: f32) -> f32 {
 /// and threshold, comparison, border color, then tuning words.
 pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
     let f = |i: usize| f32::from_bits(words[i]);
-    Fields {
+    let desc = Fields {
         mag: words[1],
         min: words[2],
         mip: words[3],
@@ -143,7 +143,102 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
         compare: words[16],
         border: [f(17), f(18), f(19), f(20)],
     }
-    .host()
+    .host();
+    if diag::on() {
+        diag::add(words, desc.MaxAnisotropy);
+    }
+    desc
+}
+
+/// `LARP_SAMPLER_DIAG=1`: one INFO line with a histogram of the console
+/// descriptions' anisotropy word (word 13), split by whether the
+/// description's filters are anisotropic, with the `MaxAnisotropy` the host
+/// sampler was given for each value. It is there to confirm how the title
+/// encodes the field (a ratio 1..16, or the hardware's `ANISO_RATIO` 0..4
+/// for 1x..16x) before the decode is changed; nothing about the samplers
+/// changes. Logged once, after [`diag::SAMPLERS`] descriptions or the first
+/// description made [`diag::AFTER`] after the first.
+mod diag {
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    /// Descriptions counted before the line is logged.
+    pub(super) const SAMPLERS: u64 = 1024;
+    /// Or the time after the first description (the title makes its world
+    /// samplers again once the upscaler's bias is known).
+    pub(super) const AFTER: Duration = Duration::from_secs(120);
+
+    /// Whether the switch is on.
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("LARP_SAMPLER_DIAG").is_ok_and(|v| !v.is_empty() && v.trim() != "0"))
+            && !DONE.load(Relaxed)
+    }
+
+    /// Set once the line is logged: the counting stops.
+    static DONE: AtomicBool = AtomicBool::new(false);
+
+    #[derive(Default)]
+    pub(super) struct Histogram {
+        first: Option<Instant>,
+        total: u64,
+        /// Word 13 -> (descriptions, the host's MaxAnisotropy for it), for
+        /// anisotropic filters ([0]) and the others ([1]).
+        words: [BTreeMap<u32, (u64, u32)>; 2],
+        /// Anisotropic descriptions' words 14 and 15 (the anisotropy's bias
+        /// and threshold), the first few kinds.
+        tuning: BTreeMap<(u32, u32), u64>,
+    }
+
+    impl Histogram {
+        pub(super) fn add(&mut self, words: &[u32; 27], host: u32) {
+            self.total += 1;
+            let aniso = words[1] >= 2 || words[2] >= 2;
+            let entry = self.words[usize::from(!aniso)].entry(words[13]).or_insert((0, host));
+            entry.0 += 1;
+            if aniso && (self.tuning.len() < 16 || self.tuning.contains_key(&(words[14], words[15]))) {
+                *self.tuning.entry((words[14], words[15])).or_default() += 1;
+            }
+        }
+
+        pub(super) fn line(&self) -> String {
+            let list = |m: &BTreeMap<u32, (u64, u32)>| {
+                if m.is_empty() {
+                    return "none".to_string();
+                }
+                m.iter().map(|(w, (n, host))| format!("{w}: {n} (host {host}x)")).collect::<Vec<_>>().join(", ")
+            };
+            let tuning = self
+                .tuning
+                .iter()
+                .map(|((bias, threshold), n)| format!("{bias:#x}/{threshold:#x}: {n}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "LARP_SAMPLER_DIAG: {} console samplers; anisotropy word (13) by value, anisotropic filters: {}; other filters: {}; anisotropic words 14/15: {}",
+                self.total,
+                list(&self.words[0]),
+                list(&self.words[1]),
+                if tuning.is_empty() { "none".to_string() } else { tuning }
+            )
+        }
+    }
+
+    pub(super) fn add(words: &[u32; 27], host: u32) {
+        static HISTOGRAM: OnceLock<Mutex<Histogram>> = OnceLock::new();
+        let mut h = HISTOGRAM.get_or_init(Mutex::default).lock().unwrap_or_else(|e| e.into_inner());
+        if DONE.load(Relaxed) {
+            return;
+        }
+        let first = *h.first.get_or_insert_with(Instant::now);
+        h.add(words, host);
+        if h.total >= SAMPLERS || first.elapsed() >= AFTER {
+            DONE.store(true, Relaxed);
+            tracing::info!("{}", h.line());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +285,31 @@ mod tests {
             assert_eq!(secondary_bias(&described(0.0, f32::NAN)), 0.0);
             assert_eq!(secondary_bias(&described(0.0, -2.585)), -2.0);
         }
+    }
+
+    #[test]
+    fn the_anisotropy_histogram_counts_words_by_filter() {
+        let mut h = diag::Histogram::default();
+        let mut aniso = [0u32; 27];
+        (aniso[1], aniso[2], aniso[13], aniso[14], aniso[15]) = (3, 3, 4, 0x10, 0x20);
+        h.add(&aniso, 4);
+        h.add(&aniso, 4);
+        aniso[13] = 16;
+        h.add(&aniso, 16);
+        let mut linear = [0u32; 27];
+        (linear[1], linear[2]) = (1, 1);
+        h.add(&linear, 1);
+        let line = h.line();
+        assert!(line.contains("4 console samplers"), "{line}");
+        assert!(line.contains("anisotropic filters: 4: 2 (host 4x), 16: 1 (host 16x)"), "{line}");
+        assert!(line.contains("other filters: 0: 1 (host 1x)"), "{line}");
+        assert!(line.contains("0x10/0x20: 3"), "{line}");
+        // The decode itself is unchanged: word 13 is the ratio, clamped.
+        assert_eq!(console(&aniso).MaxAnisotropy, 16);
+        aniso[13] = 4;
+        assert_eq!(console(&aniso).MaxAnisotropy, 4);
+        aniso[13] = 0;
+        assert_eq!(console(&aniso).MaxAnisotropy, 1);
     }
 
     #[test]
