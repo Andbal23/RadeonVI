@@ -1,39 +1,29 @@
-name: Bug or crash
-description: Something broke, crashed, looks wrong or runs badly.
+name: Bug or crash (Linux / AMD)
+description: Something broke, crashed, looks wrong or does not start on Linux with an AMD GPU.
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting! Reports with **logs and specs** get fixed far faster; without them we usually can't do anything.
+        Thanks for reporting! Reports with **logs and specs** get fixed much faster.
 
-        **Before you post:** update to the latest VODKA (launcher sidebar → Check updates) and open **PC Setup** in the launcher; it fixes the most common causes of crashes (pagefile, NVIDIA profile, GPU choice).
-
-        VODKA is **NVIDIA only**. On AMD, please use [LarpCity's AMD build](https://github.com/larpcity/larp/releases).
+        Before posting, pull the latest `feat/linux-amd-perf`, rebuild (`scripts/build-linux.sh`), and run
+        `scripts/verify-log.sh` on the play log. Please remove personal paths or names from what you paste.
 
   - type: input
-    id: version
+    id: commit
     attributes:
-      label: VODKA version
-      description: Shown at the bottom of the launcher sidebar.
-      placeholder: v0.4.13
+      label: RadeonVI commit
+      description: Output of `git rev-parse --short HEAD`.
+      placeholder: a7717af
     validations:
       required: true
 
   - type: input
     id: gpu
     attributes:
-      label: Graphics card and VRAM
-      placeholder: RTX 3070 8 GB
-    validations:
-      required: true
-
-  - type: input
-    id: driver
-    attributes:
-      label: NVIDIA driver version
-      description: Shown in PC Setup, or NVIDIA App → Drivers.
-      placeholder: "621.47"
+      label: GPU and VRAM
+      placeholder: RX 6800 XT 16 GB
     validations:
       required: true
 
@@ -41,33 +31,42 @@ body:
     id: cpu-ram
     attributes:
       label: CPU and RAM
-      placeholder: Ryzen 7 5800X, 32 GB
+      placeholder: Ryzen 7 5700X, 32 GB
     validations:
       required: true
 
   - type: input
-    id: windows
+    id: distro
     attributes:
-      label: Windows version
-      placeholder: Windows 11 24H2
+      label: Distro, kernel, desktop and session
+      placeholder: CachyOS, 7.3.8, KDE Plasma (Wayland)
     validations:
       required: true
 
-  - type: dropdown
-    id: console
+  - type: input
+    id: mesa
     attributes:
-      label: Console profile
-      options:
-        - Series S
-        - Series X
+      label: Mesa / RADV version
+      description: "`vulkaninfo --summary | grep -i driverInfo` or `pacman -Q mesa`"
+      placeholder: Mesa 26.3.2
+    validations:
+      required: true
+
+  - type: input
+    id: proton
+    attributes:
+      label: Proton / Wine and vkd3d-proton
+      description: Proton build, and whether you use its builtin vkd3d-proton or a custom `VKD3D_DLL_DIR`.
+      placeholder: GE-Proton11-17, builtin vkd3d-proton
     validations:
       required: true
 
   - type: input
     id: settings
     attributes:
-      label: Resolution, upscaler and frame generation
-      placeholder: 1920x1080, DLSS Quality, Frame Gen off
+      label: How you launched it
+      description: Command or launcher, resolution, upscaler, RT, frame generation, HDR.
+      placeholder: scripts/run-linux.sh --1440p --sdr, FSR Quality, RT on, FG off
     validations:
       required: true
 
@@ -76,11 +75,12 @@ body:
     attributes:
       label: When does it happen?
       options:
-        - Preparing shaders
+        - Building
+        - Compiling shaders / first start
         - Starting the game / loading screen
         - In game (gameplay)
         - In a cutscene
-        - In the launcher
+        - In the launcher or benchmark script
         - Other
     validations:
       required: true
@@ -89,7 +89,7 @@ body:
     id: what
     attributes:
       label: What happened?
-      description: What you expected, what happened instead, and the exact error message (e.g. "Play ended with exit code ... (0x...)"). Screenshots or short videos help.
+      description: "What you expected, what happened instead, and the exact error lines (for example `ERROR host device: ...`). Screenshots help."
     validations:
       required: true
 
@@ -98,21 +98,22 @@ body:
     attributes:
       label: How to make it happen again
       placeholder: |
-        1. Load a save in chapter 2
-        2. Drive to the bar
-        3. Crash after ~10 minutes
+        1. scripts/run-linux.sh --sdr
+        2. Load a save
+        3. Crash after ~3 seconds
     validations:
       required: true
 
   - type: textarea
     id: logs
     attributes:
-      label: Logs (required)
+      label: Logs
       description: |
         **Drag and drop the files into this box** (zip them if GitHub refuses a file):
-        - `launcher.log`: launcher → **Console → Open Logs Folder**
-        - `crashes.log` (if it crashed): `<your data folder>\7952987A\crashes.log` (data folder is in Settings → Game & Paths)
-      placeholder: Drop launcher.log and crashes.log here
+        - the play log: `/tmp/vodka_amd_play.log` (written by `scripts/run-linux.sh`)
+        - `crashes.log` if it crashed: `~/.local/share/vodka-linux-amd/data/7952987A/crashes.log`
+        - optionally the sanitized lab bundle from the launcher (**Export Sanitized Lab Bundle**)
+      placeholder: Drop the play log and crashes.log here
     validations:
       required: true
 
@@ -121,9 +122,7 @@ body:
     attributes:
       label: Checks
       options:
-        - label: I'm on the latest VODKA version.
-          required: true
-        - label: I opened PC Setup and applied the recommended fixes (or say below why not).
+        - label: I'm on the latest `feat/linux-amd-perf` commit and rebuilt it.
           required: false
-        - label: I use an NVIDIA graphics card.
-          required: true
+        - label: I use an AMD GPU with Mesa RADV (not AMDVLK / amdgpu-pro).
+          required: false

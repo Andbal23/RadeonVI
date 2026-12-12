@@ -1,5 +1,5 @@
 name: Feature request
-description: An idea or improvement for VODKA.
+description: An idea or improvement for RadeonVI on Linux / AMD.
 labels: ["enhancement"]
 body:
   - type: textarea
@@ -13,6 +13,6 @@ body:
     id: links
     attributes:
       label: Links
-      description: Another build, mod or LarpCity PR that already does it, if any.
+      description: Another build, fork, Mesa/vkd3d-proton feature or PR that already does it, if any.
     validations:
       required: false

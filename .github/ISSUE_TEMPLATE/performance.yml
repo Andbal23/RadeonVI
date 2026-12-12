@@ -1,0 +1,39 @@
+name: Performance or visual regression
+description: Lower FPS, stutter, VRAM spill or an image-quality difference compared with an earlier commit or setting.
+labels: ["performance"]
+body:
+  - type: input
+    id: commits
+    attributes:
+      label: Good and bad commit (or setting)
+      placeholder: good 933e935, bad a7717af  /  LARP_FED_REBAR=1 vs 0
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: GPU, CPU, distro, Mesa, Proton
+      placeholder: RX 7800 XT, Ryzen 5 7600, Arch, Mesa 26.3.2, GE-Proton11-17
+    validations:
+      required: true
+  - type: input
+    id: preset
+    attributes:
+      label: Benchmark preset or settings
+      placeholder: auto-bench.py --preset portwatch-rt (4K, FSR Quality, RT on, FG off)
+    validations:
+      required: true
+  - type: textarea
+    id: numbers
+    attributes:
+      label: Numbers
+      description: Average FPS, 1% and 0.1% lows, VRAM use, for each side. Output of `scripts/ab-bench.py compare` is ideal.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidence
+      description: MangoHud CSV logs, screenshots of the same spot for visual issues, or the sanitized lab bundle.
+    validations:
+      required: false
