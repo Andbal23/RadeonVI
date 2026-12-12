@@ -11,8 +11,18 @@
 //! - a number (`-1.5`, `0.5`): that offset.
 //!
 //! The offset is added to the title's incoming `desc.MipLODBias` (so it stacks
-//! on top of any in-game `manual_mip_bias` or title upscaler bias already
-//! written into the descriptor) and the sum is clamped to the D3D12 range.
+//! on top of any in-game `manual_mip_bias` written into the descriptor) and
+//! the sum is clamped to the D3D12 range.
+//!
+//! The title's own upscaler bias: the console's sampler description carries
+//! it in its secondary LOD bias (word 12, `crate::sampler::secondary_bias`;
+//! `log2(ratio) - 1`, -1.585 at FSR Quality), which `crate::sampler::console`
+//! adds to the descriptor. A console sampler that has one already has the
+//! bias `auto` names, so `auto` and `auto-soft` add nothing to it (they
+//! would double it: -1.585 - 0.585 = -2.17 at FSR Quality); they still apply
+//! to the samplers the title gives none. A number is added to every sampler,
+//! as asked. `LARP_TITLE_LEVEL_BIAS=0` drops the title's upscaler bias.
+//!
 //! Kept as the title made them: comparison samplers, minimum and maximum
 //! reduction samplers, samplers whose LOD range is flat (no mip filter, or
 //! `min_lod >= max_lod`), and point samplers (point minification and
@@ -129,6 +139,8 @@ enum Verdict {
     Reduction,
     FlatLod,
     Point,
+    /// An `auto` mode left the title's own upscaler bias as it was.
+    Titled,
 }
 
 /// `desc` with `offset` added to its bias, or as it was when it is one of the
@@ -172,6 +184,7 @@ struct Stats {
     buckets: [u64; 7],
     changed: u64,
     same: u64,
+    titled: u64,
     kept: [u64; 4],
 }
 
@@ -187,6 +200,7 @@ impl Stats {
             Verdict::Reduction => self.kept[1] += 1,
             Verdict::FlatLod => self.kept[2] += 1,
             Verdict::Point => self.kept[3] += 1,
+            Verdict::Titled => self.titled += 1,
         }
     }
 
@@ -198,8 +212,15 @@ impl Stats {
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
-            self.total, self.changed, self.same, self.kept[0], self.kept[1], self.kept[2], self.kept[3]
+            "LARP_MIP_BIAS: {} samplers; the title's own biases {hist}; changed {}, unchanged by the sum {}, the title's upscaler bias kept {}, kept: comparison {}, min/max {}, flat LOD range {}, point {}",
+            self.total,
+            self.changed,
+            self.same,
+            self.titled,
+            self.kept[0],
+            self.kept[1],
+            self.kept[2],
+            self.kept[3]
         )
     }
 }
@@ -209,27 +230,44 @@ fn stats() -> &'static Mutex<Stats> {
     STATS.get_or_init(Mutex::default)
 }
 
-/// The console decoder still applies its older DLSS-only offset. Recover
-/// the incoming bias before applying this module's policy.
+/// The console's description decoded, with the title's own biases (word 11
+/// and its upscaler's in word 12) on it.
 fn console_desc(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    let mut desc = crate::sampler::console(words);
-    desc.MipLODBias = f32::from_bits(words[11]);
-    desc
+    crate::sampler::console(words)
 }
 
+/// The offset for `mode` on a sampler the title did (`titled`) or did not
+/// give its own upscaler bias: the `auto` modes leave a titled one alone,
+/// since its bias already is the one they name.
+fn offset_for(mode: Mode, ratio: Option<f32>, titled: bool) -> f32 {
+    if titled && matches!(mode, Mode::Auto | Mode::AutoSoft) { 0.0 } else { offset(mode, ratio) }
+}
+
+/// A console sampler (`CreateSamplerX`) with the switch's offset on its bias.
 pub(crate) fn adjust_console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
-    adjust(console_desc(words))
+    adjust_titled(console_desc(words), crate::sampler::secondary_bias(words) != 0.0)
 }
 
 /// The sampler the title made, with the switch's offset on its bias. Off (the
 /// default): `desc` as it came, at the cost of one `OnceLock` read.
 pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    adjust_titled(desc, false)
+}
+
+/// [`adjust`], for a sampler that carries the title's own upscaler bias
+/// (`titled`) or not.
+fn adjust_titled(desc: D3D12_SAMPLER_DESC, titled: bool) -> D3D12_SAMPLER_DESC {
     let mode = mode();
     if mode == Mode::Off {
         return desc;
     }
     let ratio = render_ratio();
-    let (out, verdict) = apply(desc, offset(mode, ratio));
+    let (out, verdict) = apply(desc, offset_for(mode, ratio, titled));
+    let verdict = if titled && verdict == Verdict::Same && offset(mode, ratio) != 0.0 {
+        Verdict::Titled
+    } else {
+        verdict
+    };
     if SUMMARISED.load(Relaxed) {
         return out;
     }
@@ -238,10 +276,18 @@ pub(crate) fn adjust(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
     if !stats.announced {
         stats.announced = true;
         tracing::info!(
-            "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {})",
+            "LARP_MIP_BIAS: {}; offset now {:+.3} (render/display {}); the title's upscaler bias (sampler word 12, {}) {}",
             describe(mode),
             offset(mode, ratio),
-            ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}"))
+            ratio.map_or("n/a, upscaler off".to_string(), |r| format!("{r:.3}")),
+            crate::sampler::SECONDARY_SWITCH,
+            if !crate::sampler::secondary_on() {
+                "is off"
+            } else if matches!(mode, Mode::Auto | Mode::AutoSoft) {
+                "replaces the auto offset where the title gives one"
+            } else {
+                "stacks with the offset"
+            }
         );
     }
     stats.add(desc.MipLODBias, verdict);
@@ -356,6 +402,32 @@ mod tests {
     }
 
     #[test]
+    fn the_auto_modes_do_not_double_the_titles_upscaler_bias() {
+        let close = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let quality = Some(2.0 / 3.0);
+        // The title marks a world-texture sampler with FSR Quality's bias.
+        let titled = desc(|w| w[12] = (-1.585f32).to_bits());
+        let plain = desc(|_| {});
+        for mode in [Mode::Auto, Mode::AutoSoft] {
+            assert_eq!(offset_for(mode, quality, true), 0.0, "{mode:?}");
+            // (Unless the environment turns the title's bias off.)
+            if titled.MipLODBias != 0.0 {
+                // The total on a titled sampler is the title's, not the sum.
+                let (d, v) = apply(titled, offset_for(mode, quality, true));
+                assert!(close(d.MipLODBias, -1.585), "{mode:?}: {}", d.MipLODBias);
+                assert_eq!(v, Verdict::Same);
+            }
+        }
+        // Samplers the title gives none still get the auto offsets.
+        assert!(close(offset_for(Mode::AutoSoft, quality, false), -0.585));
+        assert!(close(offset_for(Mode::Auto, quality, false), -1.585));
+        assert!(close(apply(plain, offset_for(Mode::AutoSoft, quality, false)).0.MipLODBias, -0.585));
+        // A number is what was asked for, on every sampler.
+        assert_eq!(offset_for(Mode::Offset(-0.25), quality, true), -0.25);
+        assert_eq!(offset_for(Mode::Off, quality, true), 0.0);
+    }
+
+    #[test]
     fn the_histogram_buckets_the_titles_biases() {
         let mut s = Stats::default();
         for (own, v) in [
@@ -366,12 +438,14 @@ mod tests {
             (0.4, Verdict::Comparison),
             (7.0, Verdict::Reduction),
             (f32::NAN, Verdict::FlatLod),
+            (-1.585, Verdict::Titled),
         ] {
             s.add(own, v);
         }
-        assert_eq!(s.buckets, [1, 1, 0, 3, 1, 0, 1]);
-        assert_eq!((s.total, s.changed, s.same, s.kept), (7, 2, 1, [1, 1, 1, 1]));
-        assert!(s.summary().contains("7 samplers"));
+        assert_eq!(s.buckets, [2, 1, 0, 3, 1, 0, 1]);
+        assert_eq!((s.total, s.changed, s.same, s.titled, s.kept), (8, 2, 1, 1, [1, 1, 1, 1]));
+        assert!(s.summary().contains("8 samplers"));
+        assert!(s.summary().contains("upscaler bias kept 1"));
     }
 
     #[test]
