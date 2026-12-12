@@ -118,16 +118,48 @@ fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, defines: &[&str]) 
     std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
 }
 
-fn compile_variant(
-    files: &[PathBuf],
+// The output directories are locked across builds. Within a build every
+// job owns a distinct destination (and staging file). Limit parallel DXC
+// memory use even on large machines (`DXC_JOBS` raises the cap of 4), and
+// keep cargo -j1 serial.
+fn compile_pending(jobs: Vec<(&Path, PathBuf, &str)>, defines: &[&str], failed: &mut Vec<String>) {
+    if jobs.is_empty() {
+        return;
+    }
+    let compiler = dxc();
+    let most = std::env::var("DXC_JOBS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4).max(1);
+    let workers = std::env::var("NUM_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, most)
+        .min(jobs.len());
+    let queue = std::sync::Mutex::new(jobs.into_iter());
+    let worker = || {
+        std::iter::from_fn(|| queue.lock().unwrap().next())
+            .filter_map(|(from, to, profile)| compile(&compiler, from, &to, profile, defines).err())
+            .collect::<Vec<_>>()
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..workers).map(|_| scope.spawn(worker)).collect();
+        failed.extend(worker());
+        for handle in others {
+            failed.extend(handle.join().unwrap());
+        }
+    });
+}
+
+/// The compile jobs of one output folder `out`: each source whose output
+/// there is missing or older than it or than `include`. A `.views` or
+/// `.interface` file is copied into `out` when newer there.
+fn pending<'a>(
+    files: &'a [PathBuf],
     out: &Path,
     include: Option<SystemTime>,
-    dxc_path: &Path,
-    defines: &[&str],
-) -> Vec<String> {
+    failed: &mut Vec<String>,
+) -> Vec<(&'a Path, PathBuf, &'static str)> {
     std::fs::create_dir_all(out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
-    let mut tasks = Vec::new();
-    let mut failed = Vec::new();
+    let mut jobs = Vec::new();
     for path in files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -155,30 +187,15 @@ fn compile_variant(
         if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
             continue;
         }
-        tasks.push((path.clone(), to, profile));
+        jobs.push((path.as_path(), to, profile));
     }
-    if tasks.is_empty() {
-        return failed;
-    }
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(12));
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let errs = std::sync::Mutex::new(failed);
-    std::thread::scope(|s| {
-        for _ in 0..workers {
-            s.spawn(|| {
-                loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some((from, to, profile)) = tasks.get(i) else { break };
-                    if let Err(e) = compile(dxc_path, from, to, profile, defines) {
-                        errs.lock().unwrap_or_else(|p| p.into_inner()).push(e);
-                    }
-                }
-            });
-        }
-    });
-    errs.into_inner().unwrap_or_else(|p| p.into_inner())
+    jobs
 }
 
+/// Compiles every replacement twice: into `target/shader-replace` for the
+/// upstream 1,000,000-descriptor view heap, and into
+/// `target/shader-replace/heap-2097152` for the 2,097,152-descriptor heap
+/// with the RDNA wave64 paths (`LARP_RDNA_WAVE64`).
 fn replacements() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
@@ -187,22 +204,33 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
+    println!("cargo:rerun-if-env-changed=DXC_JOBS");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
     let mut files: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     files.sort();
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    // Debug, release and cross-target builds share this output, even with
+    // separate Cargo target directories. Serialize the freshness check and
+    // publication so another build cannot rename the same DXC staging file.
+    let guard = std::fs::File::options().create(true).truncate(false).read(true).write(true)
+        .open(repo.join("target").join("shader-replace.lock"))
+        .expect("open shader replacement build lock");
+    guard.lock().expect("lock shader replacement outputs");
     let mut include = None;
     newest_include(&shaders, &mut include);
-    let dxc_path = dxc();
-    let mut failed = compile_variant(&files, &out, include, &dxc_path, &["LARP_VIEW_HEAP_SIZE=1000000u"]);
-    let out_2m = out.join("heap-2097152");
-    failed.extend(compile_variant(
-        &files,
-        &out_2m,
-        include,
-        &dxc_path,
-        &["LARP_VIEW_HEAP_SIZE=2097152u", "LARP_RDNA_WAVE64=1"],
-    ));
+    let mut failed: Vec<String> = Vec::new();
+    let variants: [(PathBuf, &[&str]); 2] = [
+        (out.clone(), &["LARP_VIEW_HEAP_SIZE=1000000u"]),
+        (out.join("heap-2097152"), &["LARP_VIEW_HEAP_SIZE=2097152u", "LARP_RDNA_WAVE64=1"]),
+    ];
+    for (dir, defines) in &variants {
+        let jobs = pending(&files, dir, include, &mut failed);
+        compile_pending(jobs, defines, &mut failed);
+    }
+    // (A misnamed source is reported once, not once per variant.)
+    failed.sort_unstable();
+    failed.dedup();
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
 }

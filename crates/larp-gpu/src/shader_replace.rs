@@ -342,6 +342,8 @@ const RETIRED_ALL: &[&str] = &[
     "2d0cace65bc05bb2.pixel",
     "f841ad74ec6e7367.mesh",
     "5bd95fdec765c0d6.mesh",
+    // #663, #675: the 0.6.0 local light march leaves bright blocks in nightclub fog.
+    "6697dff15287e544.compute",
 ];
 
 /// Graphics-stage replacements retired solely due to NVIDIA's #2811 USER_ZERO
@@ -1009,6 +1011,8 @@ mod tests {
     fn retired_replacements_match_whole_names_only() {
         assert!(retired("adc5c689b0552cc2.mesh.dxil"));
         assert!(retired("b7a81f5b96f4ca93.mesh.views"));
+        assert!(retired("6697dff15287e544.compute.dxil"));
+        assert!(!retired("6697dff15287e544.pixel.dxil"));
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));

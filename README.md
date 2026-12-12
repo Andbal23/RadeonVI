@@ -17,7 +17,7 @@
 
 ---
 
-**RadeonVI** (`vodka-linux-amd`) is a Linux-first, AMD Radeon (RDNA 2 / RDNA 3) Xbox Series compatibility and performance engine forked from [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`, originally derived from `larp` / `VIctory`).
+**RadeonVI** (`vodka-linux-amd`) is a Linux-first, AMD Radeon (RDNA 2 / RDNA 3) Xbox Series compatibility and performance engine forked from [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`, originally derived from `larp` / `VIctory`).
 
 Where upstream compatibility layers focus exclusively on Windows + NVIDIA hardware, **RadeonVI** is engineered from the shader compiler up for **Mesa RADV (ACO)**, **GE-Proton + ntsync**, **Resizable BAR**, and **Native Wayland 10-bit HDR10** — targeting **Xbox Series X visual parity**, zero shader drops, rock-solid frame pacing (`1%` / `0.1%` lows), and native desktop tooling on Linux.
 
@@ -33,7 +33,7 @@ Where upstream compatibility layers focus exclusively on Windows + NVIDIA hardwa
 | **RDNA 2 / 3 Shader Lowering** | Stock `min/max/med3/fract` + legacy NVIDIA assumptions | **`host_amd` RDNA lowering** + `FAST_F16` (`v_cvt_pkrtz_f16_f32`) + **`[WaveSize(64)]` / partial-wave FP16 `half_sum`** -> **0 dropped dispatches** |
 | **Ray Tracing (RADV ACO)** | Multiple `RayQuery` objects per shader allocate separate 1 KB LDS stacks on RADV | **Unified single-`RayQuery` lowering** (2x wave occupancy & -50% VGPRs in RADV ACO) + scoped UAV barriers + pooled PostBuild scratch |
 | **G-Buffer Foliage & Character Faces** | Disabled graphics replacements or full-draw alpha artifacts | **Exact quad-sample mask variant translation** + AMD foliage shaders unlocked at **100% 4K visual parity** + safe translated face/hair |
-| **Memory & PCIe Transfers** | GTT staging copies over `copy_queue` + `VirtualQuery` NVIDIA DXCache stalls | **Direct ReBAR `GPU_UPLOAD` FedHeap**, inline graphics-prelude small uploads, `LARP_ALIAS_SHARE=1`, aggressive VRAM trim |
+| **Memory & PCIe Transfers** | GTT staging copies over `copy_queue` + `VirtualQuery` NVIDIA DXCache stalls | **Stripe-guarded ReBAR `GPU_UPLOAD` FedHeap** (upstream `LARP_HEAP_DIRECT`, on by default in `run-linux.sh`), inline graphics-prelude small uploads, `LARP_ALIAS_SHARE=1`, aggressive VRAM trim |
 | **Display, Capture & FSR** | SDR XWayland fallback + blocking synchronous screenshot dumps | **Native Wayland HDR10 (`1499 nits`, `G2084_NONE_P2020`)**, async PQ-to-sRGB LUT PNG capture, **FSR 3.1.6** startup mip-bias (`-0.585` / `-0.788`) & FG disocclusion fix |
 | **Desktop Experience** | PowerShell scripts + Edge WebView2 Windows launcher | **Native GTK4 + Libadwaita Launcher**, `.desktop` integration, MangoHud `--hud`, **PortWatch Labs** sanitized bundle exporter, hands-free `/dev/uinput` 360° A/B harness |
 
@@ -126,7 +126,7 @@ For in-depth architecture notes, troubleshooting, and tuning flags, see **[READM
 
 RadeonVI ([`Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI)) is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE) and [GPLv3 §6](https://www.gnu.org/licenses/gpl-3.0.html#section6).
 
-- **GPLv3 §5(a) modification notice:** Modified in 2026 from upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`) with Linux cross-compilation, dual `1M`/`2M` AMD replacement shaders, RDNA 2 native lowering & `FAST_F16`, unified single-`RayQuery` RADV optimizations, direct ReBAR `GPU_UPLOAD` FedHeap, async LUT HDR10 capture, Wayland HDR10 integration, native GTK4 + Libadwaita launcher, and automated A/B verification tools.
+- **GPLv3 §5(a) modification notice:** Modified in 2026 from upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`) with Linux cross-compilation, dual `1M`/`2M` AMD replacement shaders, RDNA 2 native lowering & `FAST_F16`, unified single-`RayQuery` RADV optimizations, ReBAR `GPU_UPLOAD` FedHeap enabled by default through upstream's stripe-guarded `LARP_HEAP_DIRECT`, async LUT HDR10 capture, Wayland HDR10 integration, native GTK4 + Libadwaita launcher, and automated A/B verification tools.
 - **GPLv3 §6 corresponding source:** Binary releases are always accompanied by the complete corresponding source code, build scripts, and replacement HLSL files in this repository.
 
 ### Upstream & Community Acknowledgements
