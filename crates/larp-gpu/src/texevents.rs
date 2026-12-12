@@ -1119,6 +1119,49 @@ impl Late {
     }
 }
 
+/// Marks a queued upload dropped for a release of its memory ([`release`]):
+/// the upload bytes its read counted against [`BOUND`] (0 for a read not
+/// ended, which gives its own back, [`settle_reading`]); none if it was
+/// dropped already. Wakes a drain waiting for its read.
+fn drop_for_release(state: &Mutex<Bytes>, settled: &std::sync::Condvar) -> Option<u64> {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let freed = match std::mem::replace(&mut *guard, Bytes::Dropped) {
+        Bytes::Dropped => return None,
+        Bytes::Read(_, bytes) => bytes,
+        Bytes::Waiting | Bytes::Reading => 0,
+    };
+    drop(guard);
+    settled.notify_all();
+    Some(freed)
+}
+
+/// Ends a read: the upload goes to `to` if it is still being read. If a
+/// release dropped it meanwhile, a read that counted `reserved` upload
+/// bytes against [`BOUND`] (not a drain's, `by_drain`) gives them back
+/// through `release_bytes`, as the release found nothing counted to free.
+/// Whether the read's result was kept. (Freaky-larp 634b0af, a port of
+/// the GitHub larp project's PR #3732.)
+fn settle_reading(
+    state: &Mutex<Bytes>,
+    settled: &std::sync::Condvar,
+    to: Bytes,
+    reserved: u64,
+    by_drain: bool,
+    release_bytes: impl FnOnce(u64),
+) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let kept = matches!(*guard, Bytes::Reading);
+    if kept {
+        *guard = to;
+    }
+    drop(guard);
+    settled.notify_all();
+    if !kept && !by_drain && reserved > 0 {
+        release_bytes(reserved);
+    }
+    kept
+}
+
 /// Reads and detiles `late`'s bytes unless that is done, being done by the
 /// other reader (a drain then waits for it) or of no use any more.
 /// `by_drain`: a drain reads what the texture thread has not reached; the
@@ -1138,16 +1181,8 @@ fn read_late(late: &Late, by_drain: bool) {
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // No lock is held over the read: a release marks the upload and goes on.
-    let settle = |to: Bytes| {
-        let mut state = late.state();
-        let kept = matches!(*state, Bytes::Reading);
-        if kept {
-            *state = to;
-        }
-        drop(state);
-        late.settled.notify_all();
-        kept
-    };
+    // (Nothing was counted against the bound yet: nothing to give back.)
+    let settle = |to: Bytes| settle_reading(&late.state, &late.settled, to, 0, true, |_| {});
     // The host texture, if no slot needed it yet: here, on the texture
     // thread, for nearly every one. One the host has no memory for has no
     // copy, and its entry leaves: its views read null.
@@ -1194,8 +1229,16 @@ fn read_late(late: &Late, by_drain: bool) {
         crate::texture::detile_into(&late.shape.layout, tiled, at, &f.parts)
     });
     let counted = if by_drain { 0 } else { f.total };
-    if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
-        // Released while it was read: the bytes may be anything.
+    if !settle_reading(
+        &late.state,
+        &late.settled,
+        Bytes::Read(detiled.then_some((buffer, offset)), counted),
+        f.total,
+        by_drain,
+        |n| with_queue(|q| q.bytes = q.bytes.saturating_sub(n)),
+    ) {
+        // Released while it was read: the bytes may be anything, and the
+        // upload bytes this read counted against the bound went back above.
         add(READ_RELEASED, 1);
         return;
     }
@@ -3260,14 +3303,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
             // thrown away (`read_late`), and none starts.
             let mut freed = 0;
             for p in q.uploads.iter().filter(|p| (start..end).contains(&p.late.address)) {
-                let mut state = p.late.state();
-                match std::mem::replace(&mut *state, Bytes::Dropped) {
-                    Bytes::Dropped => continue,
-                    Bytes::Read(_, bytes) => freed += bytes,
-                    Bytes::Waiting | Bytes::Reading => {}
-                }
-                drop(state);
-                p.late.settled.notify_all();
+                let Some(bytes) = drop_for_release(&p.late.state, &p.late.settled) else { continue };
+                freed += bytes;
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
@@ -5753,5 +5790,77 @@ mod arena_tests {
         assert!(!ahead(Some(ARENA), SPARES, false), "spares full");
         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use std::sync::{Condvar, Mutex};
+
+    use super::{Bytes, drop_for_release, settle_reading};
+
+    /// A texture thread's read counted its bytes, then a release dropped
+    /// the upload mid-read: the read gives back exactly its own bytes.
+    #[test]
+    fn a_read_released_mid_read_gives_its_counted_bytes_back() {
+        let (unrelated, total) = (4096u64, 16384u64);
+        let mut queued = unrelated + total;
+        let state = Mutex::new(Bytes::Reading);
+        let settled = Condvar::new();
+        // The release finds nothing counted yet.
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert_eq!(queued, unrelated + total);
+        let kept = settle_reading(&state, &settled, Bytes::Read(None, total), total, false, |n| {
+            queued = queued.saturating_sub(n);
+        });
+        assert!(!kept);
+        assert_eq!(queued, unrelated);
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+    }
+
+    /// A drain's read counts nothing against the bound: released mid-read,
+    /// it gives nothing back.
+    #[test]
+    fn a_drain_read_released_mid_read_gives_nothing_back() {
+        let unrelated = 4096u64;
+        let mut queued = unrelated;
+        let state = Mutex::new(Bytes::Reading);
+        let settled = Condvar::new();
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        let kept = settle_reading(&state, &settled, Bytes::Read(None, 0), 16384, true, |n| {
+            queued = queued.saturating_sub(n);
+        });
+        assert!(!kept);
+        assert_eq!(queued, unrelated);
+    }
+
+    /// A read that ended keeps its count until a later release frees it,
+    /// once.
+    #[test]
+    fn a_release_after_a_finished_read_frees_its_bytes_once() {
+        let (unrelated, total) = (4096u64, 16384u64);
+        let mut queued = unrelated + total;
+        let state = Mutex::new(Bytes::Reading);
+        let settled = Condvar::new();
+        let kept = settle_reading(&state, &settled, Bytes::Read(None, total), total, false, |n| {
+            queued = queued.saturating_sub(n);
+        });
+        assert!(kept);
+        assert_eq!(queued, unrelated + total);
+        let freed = drop_for_release(&state, &settled).expect("a read upload is dropped");
+        queued = queued.saturating_sub(freed);
+        assert_eq!(queued, unrelated);
+        assert_eq!(drop_for_release(&state, &settled), None);
+        assert_eq!(queued, unrelated);
+    }
+
+    #[test]
+    fn a_waiting_upload_drops_once() {
+        let state = Mutex::new(Bytes::Waiting);
+        let settled = Condvar::new();
+        assert_eq!(drop_for_release(&state, &settled), Some(0));
+        assert!(matches!(*state.lock().unwrap(), Bytes::Dropped));
+        assert_eq!(drop_for_release(&state, &settled), None);
     }
 }
