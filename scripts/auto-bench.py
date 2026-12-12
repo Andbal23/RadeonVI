@@ -466,6 +466,9 @@ def collect_meta(root: Path, env: dict[str, str], health: dict, hw: dict, git_me
         "kernel": hw.get("kernel", ""),
         "mangohud": mango,
         "env": scrub_env(env),
+        "fsr4": health.get("fsr4_requested") or env.get("LARP_FSR4", ""),
+        "fsr4_provider": health.get("fsr4_provider") or env.get("LARP_FSR4_PROVIDER", ""),
+        "fsr_runs": health.get("fsr_runs", ""),
     }
 
 
@@ -612,6 +615,20 @@ def parse_log_health(log_path: Path) -> dict:
             build_id = m.group(1).rstrip(";")
             break
     mip_bias = next((l.split("LARP_MIP_BIAS:", 1)[1].strip() for l in lines if "LARP_MIP_BIAS:" in l), "")
+    fsr4_req = ""
+    fsr4_provider = ""
+    fsr_runs = ""
+    for l in lines:
+        if not fsr4_req and "run-linux: fsr4=" in l:
+            if m := re.search(r"fsr4=([^\s]+)", l):
+                fsr4_req = m.group(1)
+            if m := re.search(r"provider=([^\s]+)", l):
+                fsr4_provider = m.group(1)
+        if not fsr_runs and "FSR: the title's upscaler context made" in l:
+            if m := re.search(r'runs="([^"]+)"', l):
+                fsr_runs = m.group(1)
+            elif m := re.search(r"runs=([^\s]+)", l):
+                fsr_runs = m.group(1)
     vkd3d_version = ""
     radv_driver = ""
     for l in lines:
@@ -634,6 +651,9 @@ def parse_log_health(log_path: Path) -> dict:
         "no_host_device": no_host_device,
         "build_id": build_id,
         "mip_bias": mip_bias,
+        "fsr4_requested": fsr4_req,
+        "fsr4_provider": fsr4_provider,
+        "fsr_runs": fsr_runs,
         "vkd3d_version": vkd3d_version,
         "radv_driver": radv_driver,
     }
@@ -765,6 +785,8 @@ def main() -> int:
     kbd = UInputDevice("VODKA AutoBench Keyboard", 0x1234, 0x5678, [KEY_ESC, KEY_ENTER, KEY_F9, KEY_F10], [])
 
     env = os.environ.copy()
+    env.pop("FSR_WATERMARK", None)
+    env.pop("FSR_FG_WATERMARK", None)
     # World entry and frame statistics are reported at info level.
     env.setdefault("LARP_LOG", "info")
     env["LARP_FRAME_RATE"] = str(args.fps_cap)

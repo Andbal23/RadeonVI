@@ -353,15 +353,38 @@ def save_settings_ini(path: Path, updates: dict[str, str]) -> None:
 
 
 def detect_hardware_summary() -> str:
-    vram_mb = None
-    for p in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_total")):
+    detect_info: dict[str, str] = {}
+    run_sh = REPO_ROOT / "scripts" / "run-linux.sh"
+    if run_sh.is_file():
         try:
-            b = int(p.read_text().strip())
-            if b > 0:
-                vram_mb = b // (1024 * 1024)
-                break
+            proc = subprocess.run(
+                ["bash", str(run_sh), "--detect"],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if line.startswith("tier="):
+                        for tok in line.split():
+                            if "=" in tok:
+                                k, v = tok.split("=", 1)
+                                detect_info[k] = v
+                        break
         except Exception:
             pass
+
+    vram_mb = detect_info.get("vram_mb")
+    if not vram_mb:
+        for p in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_total")):
+            try:
+                b = int(p.read_text().strip())
+                if b > 0:
+                    vram_mb = str(b // (1024 * 1024))
+                    break
+            except Exception:
+                pass
     wayland = os.environ.get("WAYLAND_DISPLAY") or "none (X11)"
     vodka_built = (REPO_ROOT / "target" / "x86_64-pc-windows-msvc" / "release" / "vodka.exe").exists() or (
         REPO_ROOT / "vodka.exe"
@@ -374,8 +397,18 @@ def detect_hardware_summary() -> str:
         except OSError:
             pass
     gov_note = f"{gov} (warn: add user to 'gamemode' group)" if gov == "powersave" else gov
+    tier_str = (
+        f"Tier {detect_info['tier'].upper()} ({detect_info.get('gen', '?')})  •  "
+        if "tier" in detect_info
+        else ""
+    )
+    fsr_str = (
+        f"FSR4: {detect_info.get('fsr4', 'auto')}  •  "
+        if "fsr4" in detect_info
+        else ""
+    )
     return (
-        f"VRAM: {vram_mb} MiB  •  Display: Wayland ({wayland})  •  "
+        f"{tier_str}VRAM: {vram_mb} MiB  •  {fsr_str}Display: Wayland ({wayland})  •  "
         f"CPU Gov: {gov_note}  •  vodka.exe: {'Ready' if vodka_built else 'Not built'}"
     )
 
@@ -497,7 +530,9 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self.fps_opts = ["30", "40", "60", "20"]
         self.fps_row = self._make_combo_row("Frame-rate cap", "Target game clock & frame interval", self.fps_opts)
         self.upscaler_opts = ["fsr", "xess", "off"]
-        self.upscaler_row = self._make_combo_row("Upscaler", "AMD FSR 3.1.6 or Intel XeSS", self.upscaler_opts)
+        self.upscaler_row = self._make_combo_row("Upscaler", "AMD FSR (3.1 / 4) or Intel XeSS", self.upscaler_opts)
+        self.fsr4_opts = ["auto", "off", "int8", "int8_lite", "int8_rdna2", "fp8"]
+        self.fsr4_row = self._make_combo_row("FSR Version (LARP_FSR4)", "Auto-selects per GPU tier or forces FSR 3.1 / 4 mode", self.fsr4_opts)
         self.mode_opts = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]
         self.mode_row = self._make_combo_row("Upscaler mode", "Internal render scale ratio", self.mode_opts)
         self.sharp_opts = ["off", "0.2", "0.4", "0.5", "0.6", "0.7", "0.8", "1"]
@@ -505,22 +540,22 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self.fg_opts = ["off", "2x"]
         self.fg_row = self._make_combo_row("Frame Generation", "Double displayed frames (2x)", self.fg_opts)
         self.fg_backend_opts = ["fsr", "xess"]
-        self.fg_backend_row = self._make_combo_row("Frame Generator", "FSR 3.1.6 FG or XeSS FG", self.fg_backend_opts)
+        self.fg_backend_row = self._make_combo_row("Frame Generator", "FSR 3.1 FG or XeSS FG", self.fg_backend_opts)
 
-        for r in (self.fps_row, self.upscaler_row, self.mode_row, self.sharp_row, self.fg_row, self.fg_backend_row):
+        for r in (self.fps_row, self.upscaler_row, self.fsr4_row, self.mode_row, self.sharp_row, self.fg_row, self.fg_backend_row):
             ini_group.add(r)
         box.append(ini_group)
 
-        amd_group = Adw.PreferencesGroup(title="Linux + AMD RDNA 2 Tuning (linux.env)")
+        amd_group = Adw.PreferencesGroup(title="Linux + AMD Tuning (linux.env)")
         self.hdr_switch = Adw.SwitchRow(title="Native Wayland HDR10", subtitle="Uses winewayland.drv + VkLayer_GE_hdr_colorspace")
         self.paper_white_row = Adw.SpinRow.new_with_range(80, 500, 10)
         self.paper_white_row.set_title("HDR Paper White (nits)")
         self.overlay_switch = Adw.SwitchRow(title="Show Live FPS / 1% / 0.1% Overlay", subtitle="Displays VODKA performance panel at startup (F9 toggles in-game)")
-        self.mip_opts = ["auto-soft", "auto", "off"]
+        self.mip_opts = ["off", "auto-soft", "auto"]
         self.mip_row = self._make_combo_row("Mip LOD Bias", "Negative LOD bias compensation for upscalers", self.mip_opts)
         self.async_switch = Adw.SwitchRow(title="Async Compute", subtitle="Offload compute passes onto dedicated compute queue")
-        self.rt_opts = ["all", "off"]
-        self.rt_row = self._make_combo_row("RT Fast Trace", "RDNA 2 ray-query fast trace mode", self.rt_opts)
+        self.rt_opts = ["all", "top", "off"]
+        self.rt_row = self._make_combo_row("RT Fast Trace", "Ray-query fast trace mode", self.rt_opts)
         self.weather_switch = Adw.SwitchRow(title="Weather / Heat Shimmer Fix", subtitle="Series X atmosphere parity fix")
         self.reaper_switch = Adw.SwitchRow(title="Async D3D12 Resource Reaper", subtitle="Offload resource release during camera turns")
 
@@ -657,16 +692,17 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         ini = parse_settings_ini(self._settings_ini_path())
         self._set_combo_value(self.fps_row, self.fps_opts, ini.get("frame_rate", "60"))
         self._set_combo_value(self.upscaler_row, self.upscaler_opts, ini.get("upscaler", "fsr"))
-        self._set_combo_value(self.mode_row, self.mode_opts, ini.get("upscaler_mode", "balanced"))
-        self._set_combo_value(self.sharp_row, self.sharp_opts, ini.get("upscaler_sharpening", "0.6"))
+        self._set_combo_value(self.mode_row, self.mode_opts, ini.get("upscaler_mode", "quality"))
+        self._set_combo_value(self.sharp_row, self.sharp_opts, ini.get("upscaler_sharpening", "0.2"))
         self._set_combo_value(self.fg_row, self.fg_opts, ini.get("frame_generation", "off"))
         self._set_combo_value(self.fg_backend_row, self.fg_backend_opts, ini.get("frame_generator", "fsr"))
 
         env = parse_env_file(LINUX_ENV_PATH)
+        self._set_combo_value(self.fsr4_row, self.fsr4_opts, env.get("LARP_FSR4", "auto"))
         self.hdr_switch.set_active(env.get("LARP_HDR", "1") != "0")
-        self.paper_white_row.set_value(float(env.get("LARP_HDR_PAPER_WHITE", "200")))
+        self.paper_white_row.set_value(float(env.get("LARP_HDR_PAPER_WHITE", "150")))
         self.overlay_switch.set_active(env.get("LARP_PERF_OVERLAY", "1") != "0")
-        self._set_combo_value(self.mip_row, self.mip_opts, env.get("LARP_MIP_BIAS", "auto-soft"))
+        self._set_combo_value(self.mip_row, self.mip_opts, env.get("LARP_MIP_BIAS", "off"))
         self.async_switch.set_active(env.get("LARP_ASYNC_COMPUTE", "1") != "0")
         self._set_combo_value(self.rt_row, self.rt_opts, env.get("LARP_RT_FAST_TRACE", "all"))
         self.weather_switch.set_active(env.get("LARP_WEATHER_FIX", "1") != "0")
@@ -857,6 +893,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         save_env_file(
             LINUX_ENV_PATH,
             {
+                "LARP_FSR4": self._get_combo_value(self.fsr4_row, self.fsr4_opts),
                 "LARP_HDR": "1" if self.hdr_switch.get_active() else "0",
                 "LARP_HDR_PAPER_WHITE": str(int(self.paper_white_row.get_value())),
                 "LARP_PERF_OVERLAY": "1" if self.overlay_switch.get_active() else "0",
