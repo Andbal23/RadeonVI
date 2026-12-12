@@ -304,7 +304,18 @@ pub fn texture_buffer(resource: usize, case: Case) -> Result<usize, &'static str
     made
 }
 
+/// Why a readback buffer cannot be made in a run with no host device
+/// (`LARP_ALLOW_NO_HOST_DEVICE=1`): the cause, where the stop that follows
+/// (`apps/larp` `copyback.rs`) would otherwise name only its effect, no
+/// host copy of the texture.
+const NO_HOST_DEVICE: &str = "no host D3D12 device (see the 'host device:' line above: d3d12.dll is not \
+                                  vkd3d-proton, or the GPU lacks D3D12 enhanced barriers; \
+                                  scripts/run-linux.sh --check)";
+
 fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
+    // First: without a host device no texture has a host copy, and that
+    // is the cause to name.
+    let host = crate::host::host().ok_or(NO_HOST_DEVICE)?;
     let this = resource as crate::object::This;
     if !crate::resource::is_resource(this) {
         return Err("the texture's resource object is not one of the layer's");
@@ -321,7 +332,6 @@ fn make_kept(resource: usize, case: Case) -> Result<usize, &'static str> {
     let Some(copy) = before.clone().or_else(|| crate::resource::host_copy(this)) else {
         return Err("no host copy of the texture");
     };
-    let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
     let parts = u32::from(d.MipLevels).max(1)
@@ -559,8 +569,8 @@ pub fn card_written(resource: usize) -> bool {
 /// `Err` says why there is none.
 pub fn item_block(resource: usize, level: u32, slice: u32, pitch: u32, size: u32) -> Result<usize, &'static str> {
     let this = resource as crate::object::This;
+    let host = crate::host::host().ok_or(NO_HOST_DEVICE)?;
     let copy = crate::resource::host_copy(this).ok_or("no host copy of the texture")?;
-    let host = crate::host::host().ok_or("no host")?;
     // SAFETY: a live texture.
     let d = unsafe { copy.texture.GetDesc() };
     let mips = u32::from(d.MipLevels).max(1);
