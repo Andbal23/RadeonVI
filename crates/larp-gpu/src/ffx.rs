@@ -312,29 +312,48 @@ pub fn versions(create_desc_type: u64) -> Vec<(u64, String)> {
         .collect()
 }
 
+fn match_requested_version(want: &str, available: &[(u64, String)]) -> Option<(u64, String)> {
+    available
+        .iter()
+        .find(|(_, name)| name == want || name.starts_with(want))
+        .cloned()
+}
+
 /// Returns `(id, name)` of the first provider matching `env_var` (or `fallback_var`),
 /// e.g. `LARP_FSR_VERSION=3.1` matching `"3.1.6"` or `"3.1.7"`.
 pub fn requested_version_id(create_desc_type: u64, env_var: &str, fallback_var: Option<&str>) -> Option<(u64, String)> {
-    let want = std::env::var(env_var)
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            fallback_var.and_then(|fb| {
-                std::env::var(fb)
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
-            })
-        })?;
+    let read_nonempty = |var: &str| {
+        std::env::var(var)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    };
+    let (source_var, want) = read_nonempty(env_var)
+        .map(|v| (env_var, v))
+        .or_else(|| fallback_var.and_then(|fb| read_nonempty(fb).map(|v| (fb, v))))?;
     if want.eq_ignore_ascii_case("latest") || want.eq_ignore_ascii_case("default") {
         return None;
     }
     let available = versions(create_desc_type);
-    available
-        .iter()
-        .find(|(_, name)| name == &want || name.starts_with(&want))
-        .cloned()
+    let matched = match_requested_version(&want, &available);
+    if matched.is_none() {
+        static WARNED: OnceLock<std::sync::Mutex<std::collections::HashSet<(u64, String, String)>>> = OnceLock::new();
+        let warned = WARNED.get_or_init(Default::default);
+        if warned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((create_desc_type, source_var.to_owned(), want.clone()))
+        {
+            let offered: Vec<&str> = available.iter().map(|(_, name)| name.as_str()).collect();
+            tracing::warn!(
+                env_var = source_var,
+                requested = want.as_str(),
+                offered = ?offered,
+                "FidelityFX: requested version was not offered by the runtime; using runtime default"
+            );
+        }
+    }
+    matched
 }
 
 /// The version a made context runs, as the runtime names it.
@@ -398,4 +417,19 @@ fn load() -> Result<String, String> {
     let upscaler = names(CREATE_UPSCALE);
     let framegeneration = names(CREATE_FRAMEGENERATION);
     Ok(format!("FidelityFX loader {path}; upscaler versions {upscaler}; frame generation versions {framegeneration}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_requested_version;
+
+    #[test]
+    fn requested_version_matches_exact_or_prefix() {
+        let offered = vec![(4, "4.1.2".to_owned()), (3, "3.1.6".to_owned())];
+        assert_eq!(match_requested_version("4", &offered), Some((4, "4.1.2".to_owned())));
+        assert_eq!(match_requested_version("3.1", &offered), Some((3, "3.1.6".to_owned())));
+        assert_eq!(match_requested_version("3.1.6", &offered), Some((3, "3.1.6".to_owned())));
+        assert_eq!(match_requested_version("4.2", &offered), None);
+        assert_eq!(match_requested_version("4", &[]), None);
+    }
 }

@@ -245,6 +245,31 @@ pub fn shader_opt() -> u32 {
     })
 }
 
+/// `LARP_FMAD_CONTRACT=0|1`: whether `fadd`/`fmul` pairs may contract into
+/// FMAD (`allow_fmad_contract`) during bitcode optimization when `FAST_FP` or
+/// `host_amd()` is active. Defaults to `true` (`1`); set `0`/`off` to disable
+/// contraction for A/B bisection.
+pub fn fmad_contract() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_fmad_contract(std::env::var("LARP_FMAD_CONTRACT").ok().as_deref()))
+}
+
+fn parse_fmad_contract(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[cfg(test)]
+#[test]
+fn fmad_contract_defaults_on_and_can_be_disabled() {
+    assert!(parse_fmad_contract(None));
+    assert!(parse_fmad_contract(Some("1")));
+    assert!(parse_fmad_contract(Some("on")));
+    assert!(!parse_fmad_contract(Some("0")));
+    assert!(!parse_fmad_contract(Some("off")));
+    assert!(!parse_fmad_contract(Some("false")));
+    assert!(!parse_fmad_contract(Some("no")));
+}
+
 /// `LARP_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
