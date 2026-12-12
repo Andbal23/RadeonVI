@@ -1440,6 +1440,53 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
 }
 
+const ACCESS_INDEX_BUFFER: u32 = 0x4;
+const SYNC_TRIGGERS_PFP: u32 = SYNC_ALL | SYNC_DRAW | SYNC_INDEX_INPUT | SYNC_EXECUTE_INDIRECT;
+const PFP_SYNC_GLOBAL: Global = Global {
+    sync: [SYNC_INDEX_INPUT, SYNC_INDEX_INPUT],
+    access: [ACCESS_INDEX_BUFFER, ACCESS_INDEX_BUFFER],
+};
+
+/// `LARP_BARRIER_PFP_SYNC=1`: opt-in RDNA2 (GFX10.3) Mesa 26.3+ RADV
+/// workaround. Mesa 26.3 removed unconditional `PFP_SYNC_ME` from GFX10 cache
+/// flushes unless `dstStageMask` includes a PFP-consuming stage (`INDEX_INPUT`,
+/// `DRAW_INDIRECT`, etc.). Off (`0`) by default; zero cost when unset.
+pub(crate) fn pfp_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_BARRIER_PFP_SYNC")
+            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"));
+        if on {
+            tracing::info!("barriers: RDNA2 Mesa 26.3+ PFP_SYNC_ME workaround enabled (LARP_BARRIER_PFP_SYNC=1)");
+        }
+        on
+    })
+}
+
+/// Rewrites `globals` into `out` to ensure a PFP-consuming stage is triggered
+/// on GFX10.3 RADV (Mesa 26.3+). Returns `true` when a trailing `PFP_SYNC_GLOBAL`
+/// barrier should follow the batch because layout transitions or >64 texture
+/// barriers may split inside vkd3d-proton.
+fn apply_pfp_sync(globals: &[Global], textures: &[Texture], out: &mut Vec<Global>) -> bool {
+    out.clear();
+    let mut has_pfp = false;
+    for &g in globals {
+        if (g.sync[1] & SYNC_TRIGGERS_PFP) != 0 {
+            has_pfp = true;
+        }
+        out.push(g);
+    }
+    if !has_pfp {
+        if let Some(last) = out.iter_mut().rev().find(|g| g.sync[1] != SYNC_NONE && (g.sync[1] & SYNC_SPLIT) == 0) {
+            last.sync[1] |= SYNC_INDEX_INPUT;
+            last.access[1] |= ACCESS_INDEX_BUFFER;
+        } else {
+            out.push(PFP_SYNC_GLOBAL);
+        }
+    }
+    textures.len() > 64 || textures.iter().any(|t| t.layout[0] != t.layout[1])
+}
+
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
@@ -1449,28 +1496,28 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     if on_compute {
         let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
         let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
-        let mut count = 0;
-        if !g.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_GLOBAL,
-                NumBarriers: g.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        if !t.is_empty() {
-            groups[count] = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_TEXTURE,
-                NumBarriers: t.len() as u32,
-                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: t.as_ptr().cast() },
-            };
-            count += 1;
-        }
-        // SAFETY: an open compute list; `g` and `t` outlive the call.
-        unsafe { list7.Barrier(&groups[..count]) };
+        record_raw(list7, &g, &t);
         return;
     }
+    if pfp_sync() {
+        thread_local! {
+            static PFP_GLOBALS: std::cell::RefCell<Vec<Global>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+        PFP_GLOBALS.with_borrow_mut(|pg| {
+            let trailing = apply_pfp_sync(globals, textures, pg);
+            record_raw(list7, pg, textures);
+            // Layout-changing or large (>64) texture barrier batches can split
+            // in vkd3d-proton; append a trailing PFP_SYNC_GLOBAL on DIRECT.
+            if trailing {
+                record_raw(list7, &[PFP_SYNC_GLOBAL], &[]);
+            }
+        });
+        return;
+    }
+    record_raw(list7, globals, textures);
+}
+
+fn record_raw(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -2665,5 +2712,36 @@ mod copy_source_layout_tests {
         });
         assert_eq!(gv.sync, [SYNC_NONE, SYNC_COMPUTE_SHADING]);
         assert_eq!(gv.access, [ACCESS_NO_ACCESS, ACCESS_UNORDERED_ACCESS]);
+    }
+
+    #[test]
+    fn pfp_sync_augments_or_appends_index_input_barrier() {
+        // Empty globals: appends PFP_SYNC_GLOBAL; no layout change -> no trailing.
+        let mut out = Vec::new();
+        assert!(!apply_pfp_sync(&[], &[], &mut out));
+        assert_eq!(out, [PFP_SYNC_GLOBAL]);
+
+        // Global without PFP-triggering sync: adds SYNC_INDEX_INPUT / ACCESS_INDEX_BUFFER.
+        let g = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] };
+        assert!(!apply_pfp_sync(&[g], &[], &mut out));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].sync[1], SYNC_COMPUTE_SHADING | SYNC_INDEX_INPUT);
+        assert_eq!(out[0].access[1], ACCESS_SHADER_RESOURCE | ACCESS_INDEX_BUFFER);
+
+        // Global already carrying SYNC_DRAW: left unchanged.
+        let draw = Global { sync: [SYNC_COMPUTE_SHADING, SYNC_DRAW], access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON] };
+        assert!(!apply_pfp_sync(&[draw], &[], &mut out));
+        assert_eq!(out, [draw]);
+
+        // Layout-changing texture barrier triggers trailing PFP_SYNC_GLOBAL.
+        let tex = Texture {
+            sync: [SYNC_ALL_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+            layout: [LAYOUT_GENERIC_READ, LAYOUT_COMMON],
+            resource: std::ptr::null_mut(),
+            sub: WHOLE,
+            flags: 0,
+        };
+        assert!(apply_pfp_sync(&[draw], &[tex], &mut out));
     }
 }
