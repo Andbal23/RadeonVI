@@ -501,4 +501,18 @@ mod tests {
             dt.as_secs_f64() * 1e6 / iters as f64,
         );
     }
+
+    #[test]
+    fn vop3_cmpx_writes_exec_in_either_wave_size() {
+        // v_cmpx_lt_f32 in VOP3 with s5 in its destination field.
+        let code = [0xd411_0005u32, 0x0001_e501, 0xbf81_0000].map(u32::to_le_bytes).concat();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(decoded[0].name(), Some("v_cmpx_lt_f32"));
+        for (wave64, dwords) in [(false, 1), (true, 2)] {
+            let Fields::Valu(v) = decoded[0].fields(wave64) else {
+                panic!("expected a VALU instruction");
+            };
+            assert_eq!(v.dst, Some(Operand::Scalar { code: 126, dwords }));
+        }
+    }
 }
