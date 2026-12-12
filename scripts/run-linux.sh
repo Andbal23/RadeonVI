@@ -229,7 +229,27 @@ export LARP_WEATHER_FIX="${LARP_WEATHER_FIX:-1}"
 export LARP_NO_LIVE_QUADS="${LARP_NO_LIVE_QUADS:-0}"
 export LARP_DEFER_LISTS="${LARP_DEFER_LISTS:-1}"
 export LARP_FAST_HEAP_TABLES="${LARP_FAST_HEAP_TABLES:-1}"
-export LARP_KEEP_DRAWN_PIPELINES="${LARP_KEEP_DRAWN_PIPELINES:-1}"
+# Startup preload of the graphics pipelines drawn in earlier runs (plus bake
+# and cull) is upstream's LARP_PRELOAD_NO_DEPTH (default drawn under Wine).
+# The old LARP_KEEP_DRAWN_PIPELINES=0 bisect switch maps to it being off.
+case "${LARP_KEEP_DRAWN_PIPELINES:-}" in
+    0|off|false|no) export LARP_PRELOAD_NO_DEPTH="${LARP_PRELOAD_NO_DEPTH:-off}" ;;
+esac
+unset LARP_KEEP_DRAWN_PIPELINES
+export LARP_PRELOAD_NO_DEPTH="${LARP_PRELOAD_NO_DEPTH:-drawn}"
+# The fed graphics heap in ReBAR (GPU_UPLOAD) memory, written in place behind
+# upstream's per-stripe guard (LARP_HEAP_DIRECT, LarpCity #5707). Replaces the
+# unguarded LARP_FED_REBAR path; LARP_FED_REBAR=0 still turns it off.
+case "${LARP_FED_REBAR:-}" in
+    0|off|false|no) export LARP_HEAP_DIRECT="${LARP_HEAP_DIRECT:-0}" ;;
+esac
+unset LARP_FED_REBAR
+export LARP_HEAP_DIRECT="${LARP_HEAP_DIRECT:-1}"
+# Streaming-pressure texture thinning (cardmem, LarpCity #5691) drops far and
+# middle streamed textures below the title's mip choice whenever the card is
+# past its target, a visible cut at 4K. Off for PortWatch runs; `pool` keeps
+# only the refusal-storm relief, `on` is upstream's behaviour.
+export LARP_STREAM_THIN="${LARP_STREAM_THIN:-off}"
 # Some boot movies must complete before the title can open its main menu.
 export LARP_SKIP_INTRO="${LARP_SKIP_INTRO:-off}"
 export LARP_ALIAS_SHARE="${LARP_ALIAS_SHARE:-1}"

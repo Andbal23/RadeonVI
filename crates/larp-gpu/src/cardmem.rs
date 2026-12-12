@@ -368,6 +368,61 @@ impl Pressure {
     }
 }
 
+/// What may raise the streaming pressure ([`Pressure`]): `LARP_STREAM_THIN`.
+///
+/// The pressure thins streamed textures below the title's choice, a cut in
+/// detail. `on` (unset, the default): pool refusals and the card past its
+/// target raise it, as upstream. `pool`: only refusals at the title's pool
+/// budget raise it (the refusal storm of #3080); the card past its target
+/// does not, so a card that merely runs near its target keeps every level.
+/// `off`: never; streamed textures follow the title's choice and the
+/// player's texture detail only. The summary line and the elastic pool
+/// budget run in every mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamThin {
+    On,
+    Pool,
+    Off,
+}
+
+/// [`StreamThin`] from `LARP_STREAM_THIN`'s value (case and surrounding
+/// whitespace ignored): on when unset, empty, an on word or `auto`; `None`
+/// for a value that is no word of these.
+fn parse_stream_thin(value: Option<&str>) -> Option<StreamThin> {
+    let Some(value) = value.map(|v| v.trim().to_ascii_lowercase()) else {
+        return Some(StreamThin::On);
+    };
+    match value.as_str() {
+        "" | "1" | "on" | "true" | "yes" | "auto" => Some(StreamThin::On),
+        "pool" => Some(StreamThin::Pool),
+        "0" | "off" | "false" | "no" => Some(StreamThin::Off),
+        _ => None,
+    }
+}
+
+/// `LARP_STREAM_THIN`, read once.
+pub(crate) fn stream_thin() -> StreamThin {
+    static MODE: std::sync::OnceLock<StreamThin> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let value = std::env::var("LARP_STREAM_THIN").ok();
+        let mode = parse_stream_thin(value.as_deref()).unwrap_or_else(|| {
+            tracing::warn!("LARP_STREAM_THIN: {value:?} is none of on, pool, off; read as on");
+            StreamThin::On
+        });
+        if mode != StreamThin::On {
+            tracing::info!(
+                ?mode,
+                "streaming pressure: {} (LARP_STREAM_THIN)",
+                match mode {
+                    StreamThin::Pool => "raised only by refusals at the title's pool budget, not by the card's use",
+                    _ => "off, streamed textures are never thinned below the title's choice",
+                }
+            );
+        }
+        mode
+    })
+}
+
 /// [`Pressure::level`], read at every band.
 static PRESSURE_LEVEL: AtomicU64 = AtomicU64::new(0);
 /// The frame the pressure was last stepped in.
@@ -389,12 +444,17 @@ pub(crate) fn pressure_tick(frame: u64) {
     let (p, seen) = &mut *g;
     let refused = refused_total.saturating_sub(*seen);
     *seen = refused_total;
-    let card_over = figures().is_some_and(|f| f.used > f.target());
+    let thin = stream_thin();
+    // (`LARP_STREAM_THIN=pool`: the card past its target neither raises
+    // nor holds the pressure.)
+    let card_over = thin == StreamThin::On && figures().is_some_and(|f| f.used > f.target());
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
-    if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
+    if thin != StreamThin::Off
+        && let Some(level) = p.step(Sample { refused, pool_milli, card_over })
+    {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -683,6 +743,19 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_thin_reads_its_words() {
+        assert_eq!(parse_stream_thin(None), Some(StreamThin::On));
+        for on in ["", "1", "on", " ON ", "auto", "yes"] {
+            assert_eq!(parse_stream_thin(Some(on)), Some(StreamThin::On), "{on:?}");
+        }
+        assert_eq!(parse_stream_thin(Some("Pool")), Some(StreamThin::Pool));
+        for off in ["0", "off", "Off ", "false", "no"] {
+            assert_eq!(parse_stream_thin(Some(off)), Some(StreamThin::Off), "{off:?}");
+        }
+        assert_eq!(parse_stream_thin(Some("half")), None);
+    }
 
     const GIB: u64 = 1 << 30;
     /// A Series S-like budget: what the system gives an 8 GB card.
