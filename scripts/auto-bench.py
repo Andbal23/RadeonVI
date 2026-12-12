@@ -36,6 +36,18 @@ from pathlib import Path
 
 FORK_REPO_URL = "https://github.com/Andbal23/RadeonVI"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+# Startup pipeline compilation is over: v0.6.3 logs the first line when the
+# startup hold ends; the second is the pre-v0.6.3 wording.
+PIPELINES_DRAINED = (
+    "pipelines: startup queue drained",
+    "pipelines: every queued one is made",
+)
+# The title's render phases are built (not the end of startup compilation:
+# since v0.6.3 menu input is no longer held while bursts compile).
+PIPELINES_PHASES = "pipelines: the title's render phases are built"
+# How long after the render phases (to start tapping) or after world entry
+# (to start the measured window) to wait for the drained line before going on.
+DRAIN_WAIT_SECS = 60.0
 
 EV_SYN = 0x00
 EV_KEY = 0x01
@@ -613,6 +625,8 @@ def main() -> int:
     static_lines: list[str] = []
     spin_lines: list[str] = []
     pipelines_ready = False
+    pipelines_drained = False
+    phases_built_at: float | None = None
     in_world = False
     last_status = time.monotonic()
     last_tap = 0.0
@@ -645,23 +659,40 @@ def main() -> int:
                 chunk = ""
 
             for line in chunk.splitlines():
-                if "pipelines: every queued one is made" in line or "pipelines: the title's render phases are built" in line:
-                    if not pipelines_ready:
-                        pipelines_ready = True
-                        print(f"[{now - start:6.1f}s] Pipelines ready; tapping A/Enter to enter world...")
+                if not pipelines_drained and any(s in line for s in PIPELINES_DRAINED):
+                    pipelines_drained = True
+                    print(f"[{now - start:6.1f}s] Startup pipeline queue drained.")
+                if phases_built_at is None and PIPELINES_PHASES in line:
+                    phases_built_at = now
                 if m := FPS_RE.search(line):
                     draws = int(m.group("draws"))
                     if draws >= 1000 and not in_world:
-                        if mango_tmp:
-                            mango_world_offsets = {p: p.stat().st_size for p in mango_dir.glob("*.csv")}
                         in_world = True
-                        phase = "static"
+                        # The measured window starts once startup compilation
+                        # is over, so its bursts stay out of the 1%/0.1% lows.
+                        phase = "warm"
                         phase_start = now
-                        print(f"[{now - start:6.1f}s] Entered world ({draws} draws/frame). Starting {args.settle_secs}s static baseline...")
+                        print(f"[{now - start:6.1f}s] Entered world ({draws} draws/frame).")
                 if phase == "static":
                     static_lines.append(line)
                 elif phase == "spin":
                     spin_lines.append(line)
+
+            if not pipelines_ready and (
+                pipelines_drained
+                or (phases_built_at is not None and now - phases_built_at >= DRAIN_WAIT_SECS)
+            ):
+                pipelines_ready = True
+                print(f"[{now - start:6.1f}s] Pipelines ready; tapping A/Enter to enter world...")
+
+            if phase == "warm" and (pipelines_drained or now - phase_start >= DRAIN_WAIT_SECS):
+                if mango_tmp:
+                    mango_world_offsets = {p: p.stat().st_size for p in mango_dir.glob("*.csv")}
+                if not pipelines_drained:
+                    print(f"[{now - start:6.1f}s] No drained line {DRAIN_WAIT_SECS:.0f}s after world entry; measuring anyway.")
+                phase = "static"
+                phase_start = now
+                print(f"[{now - start:6.1f}s] Starting {args.settle_secs}s static baseline...")
 
             if pipelines_ready and not in_world and now - last_tap >= 2.5:
                 pad.tap_key(BTN_SOUTH, 0.1)

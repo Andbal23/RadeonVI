@@ -35,8 +35,28 @@ echo "    FSR Upscale: ${fsr_line:-not found}"
 fsr_time=$(grep -Eo 'layer: FSR upscale [0-9.]+' "$log_file" | tail -n1 || true)
 echo "    FSR GPU:     ${fsr_time:+${fsr_time#layer: FSR upscale } ms/frame}"
 
-rebar_line=$(grep -o 'the fed graphics heap direct ReBAR per frame:.*' "$log_file" | tail -n1 || true)
-echo "    Direct ReBAR: ${rebar_line:-no flush totals logged}"
+# Upstream's stripe-guarded ReBAR fed heap (LARP_HEAP_DIRECT=1, LarpCity #5707).
+direct_on=$(grep -c 'the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT=1)' "$log_file" || true)
+direct_line=$(grep -o 'the fed graphics heap written in place (LARP_HEAP_DIRECT=1) per frame:.*' "$log_file" | tail -n1 || true)
+direct_pct=$(grep -Eo '[0-9.]+ % in place' <<<"$direct_line" || true)
+if (( direct_on > 0 )); then
+    echo "    ReBAR Heap:  on, ${direct_pct:-no per-frame line yet}"
+    if [[ -n "$direct_line" ]]; then echo "                 $direct_line"; fi
+else
+    echo "    ReBAR Heap:  off (copy queue; LARP_HEAP_DIRECT unset or no GPU upload heaps)"
+fi
+
+preload_line=$(grep -o 'pipelines: graphics_no_depth startup preload mode.*' "$log_file" | tail -n1 || true)
+drained_line=$(grep -o 'pipelines: startup queue drained.*' "$log_file" | tail -n1 || true)
+echo "    PSO Preload: ${preload_line:-not logged}"
+echo "    PSO Drained: ${drained_line:-not logged}"
+
+froxel_retired=$(grep -c 'shader replacement 6697dff15287e544\.compute\.[a-z]* is retired' "$log_file" || true)
+echo "    Froxel 6697: $( (( froxel_retired > 0 )) && echo retired || echo 'not logged as retired')"
+
+thin_mode=$(grep -o 'streaming pressure: .*(LARP_STREAM_THIN)' "$log_file" | tail -n1 || true)
+thin_count=$(grep -c 'streaming pressure: far streamed textures thinned to level [1-9]' "$log_file" || true)
+echo "    Tex Thin:    ${thin_mode:-on (upstream default)}; thinning steps: $thin_count"
 
 fg_ctx=$(grep "FSR frame generation: context made" "$log_file" | tail -n1 || true)
 echo "    FSR FG Ctx:  ${fg_ctx:-not found}"

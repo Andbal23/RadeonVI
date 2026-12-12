@@ -1,7 +1,7 @@
 # RadeonVI (`vodka-linux-amd`) — Linux + AMD Technical Architecture
 
 > **Repository:** [`https://github.com/Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI) · **[Back to Overview](README.md)** · **[☕ Buy Me a Coffee](https://www.buymeacoffee.com/andbal)** · **[❤️ Ko-fi](https://ko-fi.com/andbal)**<br>
-> **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).** Fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`), licensed under **GPL-3.0-or-later**.  
+> **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).** Fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`), licensed under **GPL-3.0-or-later**.  
 > Delivers **Xbox Series X** visual parity, **0 critical GPU/shader errors**, native **10-bit HDR10** output, **FSR 3.1.6** upscaling & frame generation, a native **GTK4 + Libadwaita desktop launcher** with **PortWatch Labs** integration ([`playability.minixs.dev`](https://playability.minixs.dev) & [`4lwayz/portwatch-vi`](https://github.com/4lwayz/portwatch-vi)), and automated hands-free `/dev/uinput` 360° benchmarking.
 
 ---
@@ -78,6 +78,22 @@ Single-run tuning checks kept the existing defaults. `RADV_EXPERIMENTAL=transfer
    - Skips Windows-only NVIDIA `DXCache` `VirtualQuery` working-set walks on non-NVIDIA GPUs (`crates/larp-gpu/src/drivercache.rs`).
 6. **Native Wayland HDR10, HDR10 Screenshots & Fixed FSR 3.1.6 FG:**  
    Launches directly via `winewayland.drv` + `VkLayer_GE_hdr_colorspace` + `DXVK_HDR=1` (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), includes ST.2084 PQ-tonemapped 4K HDR10 PNG capture in `crates/larp-gpu/src/capture.rs` (`--capture-screenshots`, `has_4k_evidence: true` in PortWatch Lab bundles), and feeds true simulation `title.frame_ms` + `meters` fallback (`1.0`) into `fsrfg::Prepare` to eliminate FG disocclusion shimmer.
+
+### Linux Defaults and Diagnostic Switches (`v0.6.3` base)
+
+`scripts/run-linux.sh` sets each value below only when the variable is not already set. Override one with `VAR=value ./scripts/run-linux.sh ...`.
+
+| Variable | Linux default | Effect |
+| :--- | :--- | :--- |
+| `LARP_HEAP_DIRECT` | `1` | Keeps the fed graphics heap in ReBAR `GPU_UPLOAD` memory and writes it in place. Upstream's per-stripe guard falls back to a queued copy while a submission in flight still reads the stripe (LarpCity #5707). `scripts/verify-log.sh` prints the `% in place` figure. `0` uses the copy queue. The old `LARP_FED_REBAR=0` still maps to `0`. |
+| `LARP_PRELOAD_NO_DEPTH` | `drawn` | Preloads pipelines drawn in earlier runs, plus bake and cull pipelines, at startup. `auto` also preloads shadow casters (more RAM, longer startup). `off` disables the preload. The old `LARP_KEEP_DRAWN_PIPELINES=0` maps to `off`. |
+| `LARP_STREAM_THIN` | `off` | Streaming-pressure texture thinning (LarpCity #5691) drops far and middle streamed textures below the title's mip choice while the card is past its memory target. `off` keeps the title's choice, which preserves 4K parity. `pool` thins only on pool refusal storms. `on` is upstream's behaviour. |
+| `LARP_HITCH_MS` | `65` | Logs frames longer than this many milliseconds by category, including pipeline waits. Use it to find what causes 0.1% lows. |
+| `LARP_KEEP_GRAPHICS_PIPELINES` | unset | `base` keeps graphics pipelines resident after startup. `all` (or `1`) also keeps quad variants. Both stop at a 4 GiB memory floor. |
+| `LARP_PIPELINE_BANNER` | unset | `off` hides the pipeline-compilation banner. `startup` shows it only while startup compilation runs. |
+| `LARP_SUBMIT_AHEAD`, `LARP_OBJECT_DIRECT`, `LARP_GPU_DETILE`, `LARP_COMPACT_TEXTURES` | upstream defaults | Candidates for A/B runs only. None is a Linux default until measured. |
+
+Leave these at their defaults on Linux: frame warp (NVIDIA only), `LARP_DLSS_KEEP_SR` and `LARP_RR_PREWARM_SR` (DLSS only), and `LARP_ALIAS_TILED` (upstream disables it on AMD and Wine).
 
 ---
 
@@ -162,7 +178,7 @@ python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
 
 This fork ([`Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI)) is licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
 
-- **GPLv3 §5(a) modification notice:** This Linux + AMD edition modifies upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.5.5`, modified 2026) with dual-heap (`1M`/`2M`) replacement HLSL compilation, RDNA 2 native float lowering and RADV-safe shader optimization, native Wayland HDR10 and PQ-tonemapped capture, Linux cross-compilation and launch scripts, a GTK4 + Libadwaita launcher with sanitized PortWatch Labs bundle export, and automated `/dev/uinput` benchmarking.
+- **GPLv3 §5(a) modification notice:** This Linux + AMD edition modifies upstream [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`, modified 2026) with dual-heap (`1M`/`2M`) replacement HLSL compilation, RDNA 2 native float lowering and RADV-safe shader optimization, native Wayland HDR10 and PQ-tonemapped capture, Linux cross-compilation and launch scripts, a GTK4 + Libadwaita launcher with sanitized PortWatch Labs bundle export, and automated `/dev/uinput` benchmarking.
 - **GPLv3 §6 corresponding source:** Any binary distribution of this fork must be accompanied by equivalent access to the complete corresponding source code for that exact build, including build scripts, replacement HLSL sources, and launcher sources.
 - **No game files:** This repository contains no original game files, executables, assets, saves, or proprietary SDK binaries.
 

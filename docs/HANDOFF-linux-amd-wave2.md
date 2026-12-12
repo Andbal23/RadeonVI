@@ -21,19 +21,29 @@ avg **36.0 FPS**, 1% low **4.4**, 0.1% low **1.34**, VRAM 15.6/16 GiB + 2.1 GiB 
 | Area | Files | Toggle to disable (for bisecting) |
 |---|---|---|
 | Async, LUT-based HDR10 screenshot capture (was a ~730 ms Present-thread stall + accidental `2^n` captures; this alone caused the bad lows) | `capture.rs`, `host.rs` (present path, `execute_own` now returns `(number, fence)`) | `LARP_CAPTURE_ON_DEMAND=0` restores `2^n` captures |
-| Drawn-PSO keep-warm, in-world PSO worker cap 3 to 6 | `pipeline/created.rs`, `pipeline/make.rs` | `LARP_KEEP_DRAWN_PIPELINES=0` |
+| Drawn-PSO keep-warm, in-world PSO worker cap 3 to 6. Since the v0.6.3 merge the keep-warm is upstream's preload tiers (`LARP_PRELOAD_NO_DEPTH`, `drawn` under Wine); the worker cap stays ours | `pipeline/created.rs`, `pipeline/make.rs` | `LARP_PRELOAD_NO_DEPTH=off` (`run-linux.sh` still maps `LARP_KEEP_DRAWN_PIPELINES=0` to it) |
 | VRAM: alias pool share, tex block 32 MB, kept mips 256 MB, window-mapped 2 GB, placement cap 70%, idle card heap trim, card-budget headroom 3072 | `run-linux.sh`, `cardmem.rs`, `shadow.rs`, `heaps.rs` | `LARP_ALIAS_SHARE=0`, `LARP_TEX_BLOCK_MB`, `LARP_KEPT_MIPS_MB`, `LARP_WINDOW_MAPPED_MB` |
-| ReBAR `GPU_UPLOAD` fed heap written directly (skips copy queue) | `heapfeed.rs`, `shadow.rs::fed_copy`, `host.rs::card_mapped_uav_buffer_in_heap` | `LARP_FED_REBAR=0` |
+| ReBAR `GPU_UPLOAD` fed heap written directly (skips copy queue). Since the v0.6.3 merge this is upstream's stripe-guarded `LARP_HEAP_DIRECT` (LarpCity #5707), on by default in `run-linux.sh`; our unguarded path was removed | `heapfeed.rs`, `heapfeed/direct.rs`, `shadow.rs::fed_copy`, `host.rs::uav_buffer_in_mapped_heap` | `LARP_HEAP_DIRECT=0` (`LARP_FED_REBAR=0` still maps to it) |
 | Small uploads inlined into the graphics prelude instead of copy queue; heap-scatter threshold 64 to 8 | `host.rs::prelude_copy_send`, `small_send`, `heap_send` | `LARP_INLINE_COPIES=0` |
 | One reused `RayQuery` per shader in 49 RT replacement shaders (RADV gives each RayQuery its own 1 KB LDS stack). ACO: `f22a76fc` occupancy 6 to 12, `6d7fe774` 5 to 10, VGPR 192 to 96 | `shaders/replace/*.compute.hlsl`, `larp-shader/src/emit/{rayquery,lower}.rs` | (revert files) |
 | AMD shader opt default `0x7DFF` = `FAST_F16` (1-op `v_cvt_pkrtz_f16_f32`) + `FAST_MUL_LEGACY` | `larp-shader/src/emit/{mod,bitcode,bitcode/opt,lower,shader}.rs` | `LARP_SHADER_OPT=15615` (old default) |
 | DoF composite `456f02b5` descriptor loads coalesced; Wave64 on 3 `numthreads(64)` shaders | 4 HLSLs | (revert files) |
 | Async-compute correctness: 5 bugs behind the old `LARP_SUBRENDER_WORKERS=5` -> `0x887A0005` (mixed DIRECT/COMPUTE list pools, compute barrier enum offset +8 instead of +6, DIRECT `check` list on compute queue, `twin_out` draw on compute list, `copyback` kepts on compute) | `barriers.rs`, `list.rs`, `list/thin.rs`, `copyback/buffers.rs`, `host.rs` | async compute only activates with `LARP_SUBRENDER_WORKERS=5` (default stays 8) |
 | RT: scoped UAV barriers instead of global, pooled PostBuild buffers; FSR GPU time zone; stack arrays | `rt.rs`, `fsr.rs` | (revert files) |
-| `stage_lists` in-place fast path for owed tables | `draw.rs` | (revert file) |
+| ~~`stage_lists` in-place fast path for owed tables~~ Removed in the v0.6.3 merge: upstream's persistent-table snapshot fix (`TableSnapshot`) replaced it. A re-port must re-check `tablefill::writes` under the `table_reading` guard and read records through `table_record` | `draw.rs` | n/a |
 | Optional Bink boot-movie skip (`flags & 0x8`, before world, first 8 opens) | `apps/larp/src/intro.rs`, `run-linux.sh` | `LARP_SKIP_INTRO=off` (Linux default) |
 | HDR: auto `WAYLANDDRV_PRIMARY_MONITOR`, `WAYLANDDRV_FORCE_HDR=1`; `ionice` before `gamemoderun`; `VKD3D_CONFIG += no_default_heap_robustness` | `run-linux.sh` | `LARP_VKD3D_HEAP_ROBUSTNESS=1` |
 | Lab bundle scrubbing, ANSI-safe log parsing, driver/kernel/repo metadata, credits | `launcher/vodka_launcher.py`, `scripts/auto-bench.py`, `README-LINUX-AMD.md` | n/a |
+
+## Upstream v0.6.3 merge
+
+`feat/linux-amd-perf` now sits on upstream `v0.6.3`. The merge commit lists every conflict decision. Changes to Linux behaviour:
+
+- `run-linux.sh` sets `LARP_HEAP_DIRECT=1`, `LARP_PRELOAD_NO_DEPTH=drawn` and `LARP_STREAM_THIN=off`. The last setting stops upstream's streaming-pressure texture thinning (LarpCity #5691) from dropping far and middle streamed textures one or more mips while the card is past its target. With `--card-budget` at VRAM minus 3072 MB, the card is past its target almost all the time. `LARP_STREAM_THIN=pool` keeps only the relief for refusal storms. `on` restores upstream's behaviour.
+- `scripts/verify-log.sh` reports the `% in place` figure for `LARP_HEAP_DIRECT`, the preload mode, the startup drain, the froxel retirement and the thinning mode.
+- `scripts/auto-bench.py` starts tapping into the world when it sees `pipelines: startup queue drained`. It falls back to 60 s after the render phases are built. It starts the measured window only after the drain, because v0.6.3 no longer holds menu input during startup compilation.
+- `6697dff15287e544.compute` (the volumetric froxel march) stays in `RETIRED_ALL`. Both DXIL variants are still compiled.
+- These must be measured before they become defaults: `LARP_HEAP_DIRECT=0/1` (the Wave 2 log showed 10.2 flushes per frame and 0 copy-queue submits; now read `% in place`), `LARP_SUBMIT_AHEAD=1`, `LARP_OBJECT_DIRECT=1`, `LARP_PRELOAD_NO_DEPTH=auto`, `LARP_GPU_DETILE=0`, `LARP_COMPACT_TEXTURES`, `MIMALLOC_PURGE_DELAY=1000` and `LARP_STREAM_THIN=pool`. Then check `--card-budget` again against the new target, which is budget minus budget/32 with a 160 MB minimum.
 
 ## Validation and remaining work
 

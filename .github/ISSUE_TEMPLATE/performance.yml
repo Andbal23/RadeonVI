@@ -6,7 +6,7 @@ body:
     id: commits
     attributes:
       label: Good and bad commit (or setting)
-      placeholder: good 933e935, bad a7717af  /  LARP_FED_REBAR=1 vs 0
+      placeholder: good 933e935, bad a7717af  /  LARP_HEAP_DIRECT=1 vs 0
     validations:
       required: true
   - type: input
