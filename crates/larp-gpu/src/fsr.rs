@@ -348,11 +348,35 @@ fn once_failed(what: &str, result: u32) {
     }
 }
 
+/// Optional `LARP_FSR_SHARPNESS=<f|off>` override for FSR RCAS sharpening
+/// (clamped to `0.0..=1.0`), avoiding `settings.ini` edits during A/B runs.
+fn parse_sharpness_override(value: Option<&str>) -> Option<f32> {
+    let raw = value?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if matches!(raw.to_ascii_lowercase().as_str(), "off" | "none" | "false") {
+        return Some(0.0);
+    }
+    match raw.parse::<f32>() {
+        Ok(v) if v.is_finite() => Some(v.clamp(0.0, 1.0)),
+        _ => {
+            tracing::warn!(value = raw, "FSR: invalid LARP_FSR_SHARPNESS, ignoring override");
+            None
+        }
+    }
+}
+
+fn sharpness_override() -> Option<f32> {
+    static OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| parse_sharpness_override(std::env::var("LARP_FSR_SHARPNESS").ok().as_deref()))
+}
+
 /// `ffxDispatch` on an FSR context: the title's description recorded by the
 /// runtime into the title's host list where the dispatch stands, with the
 /// host list and host resources in place of the title's (each described as
 /// the host texture is, the runtime's views being made of it), and the
-/// layer's sharpening ([`crate::sharpen`]; the title asks none).
+/// layer's sharpening ([`crate::sharpen`], or `LARP_FSR_SHARPNESS` override).
 pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_list: This) -> u32 {
     let _zone = larp_tracy::zone!("upscaler: FSR dispatch");
     // SAFETY: the title's description of this type.
@@ -410,7 +434,18 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
                     None => ffx::Resource::NONE,
                 };
             }
-            let sharpness = crate::sharpen::strength();
+            let override_sharpness = sharpness_override();
+            let sharpness = override_sharpness.unwrap_or_else(crate::sharpen::strength);
+            static LOGGED_SHARPNESS: AtomicBool = AtomicBool::new(false);
+            if !LOGGED_SHARPNESS.swap(true, Relaxed) {
+                tracing::info!(
+                    title_sharpen = title.sharpen,
+                    title_sharpness = title.sharpness,
+                    used_sharpness = sharpness,
+                    env_override = override_sharpness.is_some(),
+                    "FSR: sharpness at dispatch (logged once)"
+                );
+            }
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
             crate::cardzones::own(list, "layer: FSR upscale");
@@ -490,4 +525,22 @@ pub(crate) fn report(frames: f64) -> String {
         DESTROYED.load(Relaxed),
         REFUSED.load(Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_sharpness_override;
+
+    #[test]
+    fn sharpness_override_parses_values_and_clamps() {
+        assert_eq!(parse_sharpness_override(None), None);
+        assert_eq!(parse_sharpness_override(Some("  ")), None);
+        assert_eq!(parse_sharpness_override(Some("off")), Some(0.0));
+        assert_eq!(parse_sharpness_override(Some("NONE")), Some(0.0));
+        assert_eq!(parse_sharpness_override(Some("0.2")), Some(0.2));
+        assert_eq!(parse_sharpness_override(Some("2.5")), Some(1.0));
+        assert_eq!(parse_sharpness_override(Some("-0.5")), Some(0.0));
+        assert_eq!(parse_sharpness_override(Some("NaN")), None);
+        assert_eq!(parse_sharpness_override(Some("bad")), None);
+    }
 }

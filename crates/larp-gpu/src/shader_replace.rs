@@ -373,12 +373,44 @@ fn amd_graphics_replace_enabled() -> bool {
         })
 }
 
+/// Generic per-hash disable via `LARP_RETIRE=<comma list of hashes>`
+/// (each entry `<hash>` or `<hash>.<stage>`).
+fn parse_retire_list(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn custom_retired() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("LARP_RETIRE")
+            .map(|v| parse_retire_list(&v))
+            .unwrap_or_default()
+    })
+}
+
+fn matches_retired_list(name: &str, entries: &[String]) -> bool {
+    let lower = name.to_ascii_lowercase();
+    entries.iter().any(|entry| {
+        if entry.contains('.') {
+            lower.strip_prefix(entry.as_str()).is_some_and(|rest| rest.starts_with('.'))
+        } else {
+            lower.split('.').next().is_some_and(|hash| hash == entry.as_str())
+        }
+    })
+}
+
 /// Whether `name` (`<hash>.<stage>.<extension>`) belongs to a retired replacement.
 fn retired(name: &str) -> bool {
     let matches_any = |list: &[&str]| {
         list.iter().any(|r| name.strip_prefix(r).is_some_and(|rest| rest.starts_with('.')))
     };
-    matches_any(RETIRED_ALL) || (!amd_graphics_replace_enabled() && matches_any(RETIRED_NVIDIA_ONLY))
+    matches_any(RETIRED_ALL)
+        || (!amd_graphics_replace_enabled() && matches_any(RETIRED_NVIDIA_ONLY))
+        || matches_retired_list(name, custom_retired())
 }
 
 fn read(dir: &Path) -> Result<HashMap<ReplacementKey, File>, String> {
@@ -1005,7 +1037,7 @@ pub(crate) fn report() {
 
 #[cfg(test)]
 mod tests {
-    use super::{ReplacementHash, key, retired};
+    use super::{ReplacementHash, key, matches_retired_list, parse_retire_list, retired};
 
     #[test]
     fn retired_replacements_match_whole_names_only() {
@@ -1016,6 +1048,17 @@ mod tests {
         assert!(!retired("adc5c689b0552cc2.meshx.dxil"));
         assert!(!retired("adc5c689b0552cc2.pixel.dxil"));
         assert!(!retired("0000caed66eea3b1.compute.dxil"));
+    }
+
+    #[test]
+    fn custom_retire_list_matches_hashes_and_hash_stages() {
+        let entries = parse_retire_list(" 0aa7934094794dbf , 64ea0f3428db6a24.pixel , , ");
+        assert_eq!(entries, ["0aa7934094794dbf", "64ea0f3428db6a24.pixel"]);
+        assert!(matches_retired_list("0aa7934094794dbf.compute.dxil", &entries));
+        assert!(matches_retired_list("0AA7934094794DBF.compute.views", &entries));
+        assert!(matches_retired_list("64ea0f3428db6a24.pixel.dxil", &entries));
+        assert!(!matches_retired_list("64ea0f3428db6a24.compute.dxil", &entries));
+        assert!(!matches_retired_list("0aa7934094794db.compute.dxil", &entries));
     }
 
     #[test]
