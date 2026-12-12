@@ -1,6 +1,17 @@
 #!/usr/bin/env bash
+# Usage: verify-log.sh [--portwatch] [LOG]
+#   Exit 0: no critical errors. Exit 2: critical errors.
+#   --portwatch: also require PortWatch conformance of the portwatch-rt preset
+#   (3840x2160 from 2560x1440 FSR Quality, RT on, no frame generation); exit 3
+#   if the log does not conform.
 set -euo pipefail
 
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+require_portwatch=0
+if [[ "${1:-}" == "--portwatch" ]]; then
+    require_portwatch=1
+    shift
+fi
 log_file="${1:-/tmp/vodka_amd_play.log}"
 if [[ ! -f "$log_file" ]]; then
     echo "error: log file not found: $log_file" >&2
@@ -9,9 +20,22 @@ fi
 
 echo "==> VODKA Linux+AMD Log Verification: $log_file"
 
+# Keep in sync with CRITICAL_PATTERN in scripts/portwatch_log.py.
 critical_pattern='ACO ERROR|GPUVM|device[ _](removed|lost|hung)|0x887A0005|sparse residency|unhandled exception|panic!'
+critical_pattern+='|host device: no D3D12 device|no D3D12 enhanced barriers|is no ID3D12Device10'
+critical_pattern+='|copies back: .*stopping|not transcribed; stopping|Unknown interface query'
+critical_pattern+='|host ray tracing: a pass of ours does not compile'
 err_count=$(grep -ciE "$critical_pattern" "$log_file" || true)
-echo "    Critical errors (ACO/GPUVM/0x887A0005/sparse/panic/crash): $err_count"
+echo "    Critical errors (ACO/GPUVM/0x887A0005/sparse/panic/crash/no host D3D12 device/copyback stop): $err_count"
+
+if grep -q 'host device: no D3D12 device' "$log_file"; then
+    echo "    Host D3D12:  NONE - Wine's builtin d3d12 ran instead of vkd3d-proton (needs d3d12=n;d3d12core=n and"
+    echo "                 vkd3d-proton's d3d12.dll/d3d12core.dll in the prefix, e.g. via VKD3D_DLL_DIR)"
+fi
+vkd3d_line=$(grep -Eo 'vkd3d-proton - build: [^ ]+' "$log_file" | head -n1 || true)
+echo "    vkd3d:       ${vkd3d_line:-not logged}"
+rt_line=$(grep -Eo 'host ray tracing: (on|off|LARP_RT=off|needs tier)[^;]{0,60}' "$log_file" | head -n1 || true)
+echo "    Ray Tracing: ${rt_line:-not logged}"
 
 build_line=$(grep -m1 "VODKA-BUILD-ID:" "$log_file" || true)
 echo "    Build:       ${build_line:-not found}"
@@ -78,9 +102,17 @@ else
     echo "    Latest FPS:  ${last_fps:-none}"
 fi
 
+echo "    PortWatch portwatch-rt conformance:"
+pw_rc=0
+python3 "$script_dir/portwatch_log.py" conform "$log_file" || pw_rc=$?
+
 if (( err_count > 0 )); then
     echo "==> FAIL: $err_count critical error(s) found:"
     grep -im10 -E "$critical_pattern" "$log_file"
     exit 2
+fi
+if (( require_portwatch && pw_rc != 0 )); then
+    echo "==> FAIL: the run does not follow PortWatch's settings rule (see above)"
+    exit 3
 fi
 echo "==> PASS: 0 critical GPU/shader/crash errors"
