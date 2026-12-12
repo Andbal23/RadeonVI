@@ -2286,15 +2286,38 @@ pub(crate) fn kept_bytes() -> u64 {
 /// resources — they are placed resources (`CreatePlacedResource` inside D3D12MA
 /// heaps), and the D3D12 spec forbids `SetResidencyPriority` on placed resources
 /// (triggers `DXGI_ERROR_INVALID_CALL` 0x887A0001 when VRAM crosses threshold).
+///
+/// The handles' lock is only tried: while a streaming thread holds it the
+/// look waits for the next submission (of this frame or a later one)
+/// rather than holding the submission up (freaky-larp).
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+    if LAST_TRIM_FRAME.load(Relaxed) == frame {
         return;
     }
-    with_mips(|m| m.store.trim());
+    let Some(mut guard) = lock_if_free(&MIPS) else { return };
+    // Marked under the lock, so a frame looks once.
+    if LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
+        return;
+    }
+    // (No handle yet: nothing kept.)
+    if let Some(m) = guard.as_mut() {
+        m.store.trim();
+    }
+    drop(guard);
     if compact_enabled() {
         check_compaction();
+    }
+}
+
+/// `lock`, if no thread holds it now (a poisoned lock is taken, as
+/// [`with_mips`] does).
+fn lock_if_free<T>(lock: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
+    match lock.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }
 
@@ -3862,6 +3885,47 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use std::sync::{Arc, Barrier, Mutex};
+
+    use super::lock_if_free;
+
+    #[test]
+    fn a_held_lock_defers_the_look_and_a_free_one_takes_it() {
+        let lock = Arc::new(Mutex::new(Some(0u32)));
+        let (held, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+        let holder = {
+            let (lock, held, release) = (lock.clone(), held.clone(), release.clone());
+            std::thread::spawn(move || {
+                let _guard = lock.lock().unwrap();
+                held.wait();
+                release.wait();
+            })
+        };
+        held.wait();
+        assert!(lock_if_free(&lock).is_none());
+        release.wait();
+        holder.join().unwrap();
+        *lock_if_free(&lock).expect("free now") = Some(1);
+        assert_eq!(*lock.lock().unwrap(), Some(1));
+    }
+
+    #[test]
+    fn a_poisoned_lock_is_taken() {
+        let lock = Arc::new(Mutex::new(Some(5u32)));
+        let poisoner = lock.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoner.lock().unwrap();
+            panic!("poisons the lock");
+        })
+        .join();
+        assert!(lock.is_poisoned());
+        *lock_if_free(&lock).expect("poisoned, not held") = Some(6);
+        assert_eq!(*lock.lock().unwrap_or_else(|e| e.into_inner()), Some(6));
     }
 }
 
