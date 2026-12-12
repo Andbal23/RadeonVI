@@ -781,6 +781,21 @@ impl UniformJoins {
     }
 }
 
+/// Whether an instruction writes memory that is a UAV on the host: image and
+/// buffer stores and atomics, and GLOBAL (not LDS) flat stores and atomics,
+/// which the console makes visible to the group at s_barrier too.
+fn writes_uav(fields: &Fields, name: &str) -> bool {
+    let uav = matches!(fields, Fields::Image { .. } | Fields::Buffer { .. })
+        || (matches!(fields, Fields::Flat { lds: false, .. }) && name.starts_with("global_"));
+    uav && (name.contains("store") || name.contains("atomic"))
+}
+
+/// DXIL barrier mode: group synchronization and a group-shared fence, plus a
+/// UAV memory fence when the program writes UAVs.
+const fn barrier_mode(writes_uavs: bool) -> u32 {
+    if writes_uavs { 1 | 2 | 8 } else { 1 | 8 }
+}
+
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let shared = Shared::of(parts);
@@ -3359,10 +3374,7 @@ impl<'a> Lower<'a> {
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
-        let writes_uavs = insts().any(|i| {
-            matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
-                && (i.name().contains("store") || i.name().contains("atomic"))
-        });
+        let writes_uavs = insts().any(|i| writes_uav(&i.fields, i.name()));
         let mut console_lanes = false;
         // LDS accesses get a group barrier each (a console wave split in two host waves)
         let mut split_lds = false;
@@ -8360,7 +8372,7 @@ impl<'a> Lower<'a> {
                 // host, and NVIDIA's waits for every thread; the console's
                 // barrier is the wave's, and a wave that ended is not
                 // waited for.
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let mode = barrier_mode(self.writes_uavs);
                 self.meets.push(b);
                 let mode = self.s.m.i32(mode);
                 let void = self.s.t.void;
@@ -16903,5 +16915,40 @@ mod half_sum_tests {
         let _ballot = s.op(b, "waveActiveBallot", Attr::NoUnwind, four, 116, &[yes]);
         let mask = s.m.i32(1);
         let _bits = s.op(b, "unaryBits.i32", Attr::ReadNone, s.t.i32, 32, &[mask]);
+    }
+}
+
+#[cfg(test)]
+mod uav_fence_tests {
+    use super::{barrier_mode, writes_uav};
+    use crate::gfx10::{Cache, Fields};
+
+    fn flat(lds: bool) -> Fields {
+        Fields::Flat {
+            dst: None,
+            addr: None,
+            data: None,
+            saddr: None,
+            offset: 0,
+            lds,
+            cache: Cache::default(),
+        }
+    }
+
+    #[test]
+    fn global_flat_stores_and_atomics_request_uav_fence() {
+        let fields = flat(false);
+        assert!(writes_uav(&fields, "global_store_dword"));
+        assert!(writes_uav(&fields, "global_atomic_add"));
+        assert!(!writes_uav(&fields, "global_load_dword"));
+        assert!(!writes_uav(&fields, "flat_store_dword"));
+        assert!(!writes_uav(&fields, "scratch_store_dword"));
+        assert_eq!(barrier_mode(writes_uav(&fields, "global_store_dword")), 1 | 2 | 8);
+        assert_eq!(barrier_mode(writes_uav(&fields, "global_load_dword")), 1 | 8);
+    }
+
+    #[test]
+    fn lds_backed_flat_store_does_not_request_uav_fence() {
+        assert!(!writes_uav(&flat(true), "global_store_dword"));
     }
 }
