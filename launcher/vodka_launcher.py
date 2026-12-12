@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
 Native Linux GTK4 + Libadwaita desktop launcher for VODKA Linux + AMD (RDNA 2/3).
-Includes Play & Status, Graphics & Tuning, PortWatch Labs (Lab Runs + Sanitized Zip
-+ Markdown Export + Endpoint Upload), and Paths & Build tabs.
+Includes Play & Status, Graphics & Tuning, PortWatch Lab (Lab Runs, PortWatch
+evidence sessions, Sanitized Zip with the Lab's frame-time log, Markdown Export,
+Endpoint Upload), and Paths & Build tabs.
+
+The PortWatch Lab is https://portwatch-vi.xyz/lab/ (reports are filed by hand
+at /lab/#report). playability.minixs.dev is a separate MiniXS-only site.
 """
 
 from __future__ import annotations
@@ -31,11 +35,16 @@ from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+import portwatch_log  # noqa: E402
 LINUX_ENV_PATH = REPO_ROOT / "linux.env"
 DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "vodka-linux-amd" / "data"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "vodka-linux-amd"
 DEFAULT_LOG_PATH = Path("/tmp/vodka_amd_play.log")
-PORTWATCH_PORTAL_URL = "https://playability.minixs.dev"
+# The PortWatch Lab, where testers nominate builds and file reports. Not
+# playability.minixs.dev: that site only takes official signed MiniXS releases.
+PORTWATCH_PORTAL_URL = "https://portwatch-vi.xyz/lab/"
+PORTWATCH_REPORT_URL = "https://portwatch-vi.xyz/lab/#report"
 PORTWATCH_VI_URL = "https://github.com/4lwayz/portwatch-vi"
 FORK_REPO_URL = "https://github.com/Andbal23/RadeonVI"
 
@@ -127,7 +136,13 @@ def _scrub_obj(obj):
     return obj
 
 
-def _sanitize_run_record(run: dict, has_log: bool = False, shot_names: list[str] | None = None, has_frames: bool = False) -> dict:
+def _sanitize_run_record(
+    run: dict,
+    has_log: bool = False,
+    shot_names: list[str] | None = None,
+    has_frames: bool = False,
+    has_portwatch_log: bool = False,
+) -> dict:
     clean = _scrub_obj(copy.deepcopy(run))
     clean["log_path"] = "play.log" if has_log else ""
     attachments = clean.setdefault("attachments", {})
@@ -138,6 +153,8 @@ def _sanitize_run_record(run: dict, has_log: bool = False, shot_names: list[str]
         attachments["screenshots"] = [f"screenshots/{Path(s).name}" for s in attachments["screenshots"]]
     if frames := attachments.get("mangohud"):
         frames["path"] = "mangohud-frames.csv" if has_frames else ""
+    if attachments.get("portwatch_frames") or has_portwatch_log:
+        attachments["portwatch_frames"] = "portwatch-frames.csv" if has_portwatch_log else ""
     clean.setdefault("repo_url", FORK_REPO_URL)
     return clean
 
@@ -156,6 +173,36 @@ def format_markdown_report(run: dict) -> str:
     stack_line = f"- **Linux Stack:** {' | '.join(stack_parts)}\n" if stack_parts else ""
     mango = run.get("attachments", {}).get("mangohud", {})
     mango_line = f"- **MangoHud:** {mango['frames']} frames over {mango['duration_secs']} s in-world\n" if mango else ""
+    mem = run.get("memory") or {}
+    mem_parts = []
+    if mem.get("vram_peak_gib") is not None:
+        mem_parts.append(f"VRAM peak {mem['vram_peak_gib']} GB (median {mem.get('vram_median_gib', '?')} GB)")
+    if mem.get("gtt_peak_gib") is not None:
+        mem_parts.append(f"GTT peak {mem['gtt_peak_gib']} GB")
+    if mem.get("ram_process_peak_gib") is not None:
+        mem_parts.append(f"game-process RAM peak {mem['ram_process_peak_gib']} GB (median {mem.get('ram_process_median_gib', '?')} GB)")
+    mem_line = f"- **Memory:** {' | '.join(mem_parts)}\n" if mem_parts else ""
+    stab_f = perf.get("frame_stability") or {}
+    stab_line = (
+        f"- **Frame Stability:** frame-to-frame p95 {stab_f.get('delta_p95_ms')} ms, largest {stab_f.get('delta_max_ms')} ms | "
+        f"spikes >50 ms: {stab_f.get('spikes_50')}, >100 ms: {stab_f.get('spikes_100')}\n"
+        if stab_f.get("delta_p95_ms") is not None
+        else ""
+    )
+    pwr = run.get("portwatch") or {}
+    conf = pwr.get("conformance") or {}
+    flog = pwr.get("frame_log") or {}
+    pw_line = ""
+    if pwr:
+        rule = "follows the Lab's settings rule" if conf.get("ok") else ("does NOT follow the settings rule" if conf else "not checked")
+        log_note = (
+            f"frame log `portwatch-frames.csv` (Application `{flog.get('exe_name', pwr.get('exe_name', '?'))}`) passes the Lab's log check"
+            if flog.get("ok")
+            else "no Lab frame log"
+        )
+        mins = (pwr.get("in_world_secs") or 0) / 60.0
+        weight = "full weight" if pwr.get("full_weight") else "under 5 min: counts half"
+        pw_line = f"- **PortWatch:** {rule} | {log_note} | {mins:.1f} min in the world ({weight})\n"
     return (
         f"### VODKA Linux + AMD — PortWatch Lab Report (`{run.get('id', 'unknown')}`)\n"
         f"- **Preset:** `{run.get('preset', 'custom')}` | **Layer:** `{run.get('layer_version', 'vodka-linux-amd')}` | **Repo:** {repo_str}\n"
@@ -164,10 +211,27 @@ def format_markdown_report(run: dict) -> str:
         f"- **Settings:** {cfg.get('resolution', '?')} | {cfg.get('display', '?')} | {cfg.get('upscaler', '?')} | FG: {cfg.get('frame_gen', 'Off')} | RT: {cfg.get('ray_tracing', 'HW-RT')}\n"
         f"- **Overall Performance:** **{perf.get('avg_fps', '?')} avg FPS** | **1% Low: {perf.get('p1_low_fps', '?')} FPS** | **0.1% Low: {perf.get('p01_low_fps', '?')} FPS** | Avg Frame: {perf.get('avg_frametime_ms', '?')} ms\n"
         f"{mango_line}"
+        f"{stab_line}"
+        f"{mem_line}"
+        f"{pw_line}"
         f"- **Static Baseline:** {static.get('avg_fps', '?')} avg FPS (1% Low: {static.get('p1_low_fps', '?')}, 0.1% Low: {static.get('p01_low_fps', '?')}, Med Present: {static.get('median_present_ms', '?')} ms)\n"
         f"- **360° Camera Spin:** {spin.get('avg_fps', '?')} avg FPS (1% Low: {spin.get('p1_low_fps', '?')}, 0.1% Low: {spin.get('p01_low_fps', '?')}, P99 Present: {spin.get('p99_present_ms', '?')} ms)\n"
         f"- **Stability:** Exit `{stab.get('exit_code', 0)}` | Critical Errors: `{stab.get('critical_errors', 0)}` | Untranslated Shaders: `{stab.get('untranslated_shaders', 0)}` | Quad-Mask Missing: `{stab.get('quad_mask_missing', 0)}`\n"
     )
+
+
+def portwatch_evidence_log(run: dict) -> str:
+    """The run's PortWatch frame-time log, only if the run followed the Lab's
+    settings rule and the log still passes the Lab's own check (header with
+    MsBetweenPresents, >= 300 frames and 60 s, the build's process name, no
+    generated frames). Evidence that fails is never exported."""
+    pwr = run.get("portwatch") or {}
+    path = (run.get("attachments") or {}).get("portwatch_frames") or ""
+    if not path or not (pwr.get("conformance") or {}).get("ok") or not Path(path).is_file():
+        return ""
+    text = Path(path).read_text(encoding="utf-8", errors="replace")
+    exe = pwr.get("exe_name") or portwatch_log.DEFAULT_EXE_NAME
+    return text if portwatch_log.check_frame_log(text, exe, Path(path).name)["ok"] else ""
 
 
 def export_sanitized_zip(run: dict, exports_dir: Path) -> Path:
@@ -188,8 +252,13 @@ def export_sanitized_zip(run: dict, exports_dir: Path) -> Path:
             valid_shots.append(sp)
     frame_path = run.get("attachments", {}).get("mangohud", {}).get("path")
     frames = Path(frame_path).read_text(encoding="utf-8", errors="replace") if frame_path and Path(frame_path).is_file() else ""
+    portwatch_frames = portwatch_evidence_log(run)
     clean_run = _sanitize_run_record(
-        run, has_log=bool(scrubbed_log), shot_names=[sp.name for sp in valid_shots], has_frames=bool(frames)
+        run,
+        has_log=bool(scrubbed_log),
+        shot_names=[sp.name for sp in valid_shots],
+        has_frames=bool(frames),
+        has_portwatch_log=bool(portwatch_frames),
     )
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("lab_run.json", json.dumps(clean_run, indent=2))
@@ -198,6 +267,9 @@ def export_sanitized_zip(run: dict, exports_dir: Path) -> Path:
             zf.writestr("play.log", scrubbed_log)
         if frames:
             zf.writestr("mangohud-frames.csv", scrub_log_text(frames))
+        if portwatch_frames:
+            # Upload this file as the frame-time log at /lab/#report.
+            zf.writestr("portwatch-frames.csv", portwatch_frames)
         for sp in valid_shots:
             zf.write(sp, arcname=f"screenshots/{sp.name}")
     return zip_path
@@ -482,7 +554,8 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         clamp.set_child(box)
 
         info_banner = Adw.Banner(
-            title="PortWatch Labs: Run standardized 4K/1440p benchmarks with 1% & 0.1% Lows, export Sanitized Zip bundles, or upload to a custom Labs API.",
+            title="PortWatch Lab (portwatch-vi.xyz/lab): 4K output from 1440p FSR Quality, RT on, no frame generation. "
+            "Record a 5-minute evidence session, then file the report by hand with portwatch-frames.csv as the frame log.",
             revealed=True,
         )
         box.append(info_banner)
@@ -490,6 +563,11 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         runner_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         for label, preset_args, css in [
             ("Run PortWatch Lab RT (4K FSR Quality, Live HUD)", ["--preset", "portwatch-rt", "--hdr"], "suggested-action"),
+            (
+                "Record PortWatch Evidence (5 min in-world)",
+                ["--preset", "portwatch-rt", "--portwatch-evidence", "--evidence-minutes", "5"],
+                None,
+            ),
             ("Run 4K HDR10 Balanced + FG 2x (Live HUD)", ["--preset", "4k-hdr-fg", "--4k", "--hdr", "--fg", "2x"], None),
         ]:
             b = Gtk.Button(label=label)
@@ -511,7 +589,9 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
 
         export_group = Adw.PreferencesGroup(
             title="Export & PortWatch Submission",
-            description="Note: api.minixs.dev only accepts official signed MiniXS releases; custom layers use Sanitized Zip / Markdown export or a custom Labs endpoint URL.",
+            description="PortWatch Lab reports are filed by hand at portwatch-vi.xyz/lab (#report): attach portwatch-frames.csv "
+            "from the exported bundle as the frame-time log and post a 4K screenshot in the Lab's #evidence channel. "
+            "playability.minixs.dev is a separate site that only takes official signed MiniXS releases.",
         )
         self.labs_url_row = Adw.EntryRow(title="Custom Labs Upload Endpoint URL (optional)")
         export_group.add(self.labs_url_row)
@@ -522,7 +602,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             ("Export Sanitized Lab Bundle (.zip)", self._on_export_lab_zip, "suggested-action"),
             ("Copy PortWatch Markdown", self._on_copy_lab_md, None),
             ("Upload Selected Run", self._on_upload_lab_run, None),
-            ("Open Playability Portal", self._on_open_portal, None),
+            ("Open PortWatch Lab", self._on_open_portal, None),
             ("Open PortWatch VI", self._on_open_portwatch_vi, None),
         ]:
             b = Gtk.Button(label=label)
@@ -532,7 +612,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             act_row.append(b)
         box.append(act_row)
 
-        self.stack.add_titled_with_icon(scroll, "labs", "PortWatch Labs", "utilities-system-monitor-symbolic")
+        self.stack.add_titled_with_icon(scroll, "labs", "PortWatch Lab", "utilities-system-monitor-symbolic")
 
     def _build_paths_page(self) -> None:
         scroll = Gtk.ScrolledWindow(vexpand=True)
@@ -626,9 +706,16 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             spin = perf.get("spin", {})
             prefix = "● " if idx == self.selected_run_idx else ""
             title = f"{prefix}{run.get('preset', 'custom')}  •  {cfg.get('resolution', '?')} {cfg.get('display', '')} ({cfg.get('upscaler', '?')}, FG: {cfg.get('frame_gen', 'Off')})"
+            mem = run.get("memory") or {}
+            pwr = run.get("portwatch") or {}
+            conf = pwr.get("conformance")
+            pw_state = "" if not conf else ("  |  PortWatch: ok" if conf.get("ok") else "  |  PortWatch: rule not met")
+            if (pwr.get("frame_log") or {}).get("ok"):
+                pw_state += f", log {(pwr.get('in_world_secs') or 0) / 60:.1f} min"
             sub = (
                 f"Avg: {perf.get('avg_fps', '?')} FPS  |  1% Low: {perf.get('p1_low_fps', '?')}  |  0.1% Low: {perf.get('p01_low_fps', '?')}  |  "
-                f"Spin: {spin.get('avg_fps', '?')} FPS  |  Errors: {stab.get('critical_errors', 0)}"
+                f"Spin: {spin.get('avg_fps', '?')} FPS  |  VRAM: {mem.get('vram_peak_gib', '?')} GB  |  Errors: {stab.get('critical_errors', 0)}"
+                f"{pw_state}"
             )
             row = Adw.ActionRow(title=title, subtitle=sub, activatable=True)
             row.connect("activated", self._on_select_lab_run, idx)
@@ -664,7 +751,10 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             self.toast("No Lab Run selected")
             return
         zip_path = export_sanitized_zip(run, self._data_dir() / "exports")
-        self.toast(f"Exported sanitized bundle: {zip_path.name}")
+        if portwatch_evidence_log(run):
+            self.toast(f"Exported {zip_path.name}; file the report at {PORTWATCH_REPORT_URL} with portwatch-frames.csv")
+        else:
+            self.toast(f"Exported sanitized bundle: {zip_path.name} (no PortWatch frame log: not a conforming evidence run)")
         subprocess.Popen(["xdg-open", str(zip_path.parent)])
 
     def _on_copy_lab_md(self, _btn: Gtk.Button) -> None:

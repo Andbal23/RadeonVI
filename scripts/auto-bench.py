@@ -1,25 +1,32 @@
 #!/usr/bin/env python3
 """
-Automated hands-free world-entry, static baseline, and 360-degree camera-spin
-profiler/benchmark for VODKA Linux + AMD.
+Automated hands-free world-entry, static baseline, 360-degree camera-spin and
+optional walk-around profiler/benchmark for VODKA Linux + AMD.
 
 Features:
 - Creates virtual /dev/uinput Xbox 360 gamepad + keyboard BEFORE Wine launches.
 - Shows live on-screen FPS / 1% low / 0.1% low / VRAM overlay (LARP_PERF_OVERLAY=1)
   by default (opt out with --no-overlay).
 - Supports PortWatch Lab presets (--preset portwatch-rt, etc.) and FG (--fg 2x).
-- Computes avg FPS, 1% low FPS, 0.1% low FPS, median/p95/worst frametimes,
-  stability counters, and appends results to $LARP_DATA_LINUX/lab_runs.json.
+- --frames logs every frame with MangoHud (HUD hidden): true 1%/0.1% lows,
+  frame-to-frame deltas and spike counts per phase. On for evidence runs.
+- Samples VRAM/GTT (sysfs), GPU temperature/clock and the game process's RAM
+  at 1 Hz; records commit, Proton, vkd3d-proton, Mesa, kernel and a scrubbed
+  env allowlist with every report.
+- --portwatch-evidence checks the run against PortWatch's settings rule
+  (4K output from 1440p FSR Quality, RT on, no frame generation, 0 critical
+  errors) and only then exports a PresentMon-style frame log
+  (portwatch-frames.csv) that the Lab's log check accepts.
+  --evidence-minutes 5 makes it a full-weight (>= 5 min in-world) session.
+- Appends results to $LARP_DATA_LINUX/lab_runs.json (skipped with
+  VODKA_LAB_RECORD=0, as A/B harnesses do).
 """
 
 from __future__ import annotations
 
 import argparse
-import csv
 import fcntl
-import io
 import json
-import math
 import os
 import platform
 import re
@@ -33,6 +40,9 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import portwatch_log as pw  # noqa: E402
 
 FORK_REPO_URL = "https://github.com/Andbal23/RadeonVI"
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
@@ -83,8 +93,15 @@ FPS_RE = re.compile(
 )
 PRESENT_RE = re.compile(
     r"times between presents over \d+ frames:\s+shortest (?P<min>\d+\.\d+) ms, median (?P<med>\d+\.\d+), 95th percentile (?P<p95>\d+\.\d+), 99th (?P<p99>\d+\.\d+), longest (?P<max>\d+\.\d+)"
+    r"(?:; change from one to the next: median (?P<dmed>\d+\.\d+) ms, 95th percentile (?P<dp95>\d+\.\d+), largest (?P<dmax>\d+\.\d+))?"
 )
-CRITICAL_RE = re.compile(r"ACO ERROR|GPUVM|device[ _](removed|lost|hung)|0x887A0005|sparse residency|unhandled exception|panic!", re.IGNORECASE)
+# Shared with verify-log.sh and the launcher (scripts/portwatch_log.py).
+CRITICAL_RE = pw.CRITICAL_RE
+# The layer runs without a host GPU: stop waiting for the world at once.
+NO_HOST_DEVICE = "host device: no D3D12 device"
+# Variables recorded with each run (values that look like paths are scrubbed).
+ENV_ALLOW_RE = re.compile(r"^(LARP_|VKD3D_|RADV_|MESA_|ACO_|AMD_|DXVK_|WINE|PROTON_|VODKA_|GLIBC_TUNABLES$|MANGOHUD$)")
+ENV_DENY_RE = re.compile(r"TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|_KEY$|URL$")
 
 
 class UInputDevice:
@@ -151,7 +168,45 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--profile", action="store_true", help="Enable LARP_CARD_TIMES=1 GPU breakdown")
     p.add_argument("--no-overlay", action="store_true", help="Hide the live on-screen FPS/1%%/0.1%% overlay")
     p.add_argument("--capture-screenshots", action="store_true", help="Capture full-res 4K screenshots via LARP_CAPTURE during static & spin")
-    p.add_argument("--portwatch-evidence", action="store_true", help="Record at least 60 seconds of in-world, per-frame MangoHud telemetry and 4K screenshots")
+    p.add_argument(
+        "--portwatch-evidence",
+        action="store_true",
+        help="PortWatch evidence run: per-frame MangoHud log, 4K screenshots, conformance check, PresentMon-style portwatch-frames.csv",
+    )
+    p.add_argument(
+        "--evidence-minutes",
+        type=float,
+        default=0.0,
+        help="In-world session length in minutes (static + spin + walk-around); 5 or more gives a full-weight PortWatch report",
+    )
+    p.add_argument(
+        "--roam",
+        default="walk",
+        choices=["walk", "spin", "still"],
+        help="What the session does after the spin phase when --evidence-minutes asks for more time (default: walk with camera turns)",
+    )
+    p.add_argument(
+        "--frames",
+        action="store_true",
+        help="Log every frame with MangoHud (HUD hidden) for true 1%%/0.1%% lows and stability metrics (on with --portwatch-evidence)",
+    )
+    p.add_argument(
+        "--min-frame-secs",
+        type=float,
+        default=None,
+        help="Least in-world seconds of MangoHud frames for per-frame statistics (default: 60 for evidence, 10 otherwise)",
+    )
+    p.add_argument(
+        "--warmup-secs",
+        type=float,
+        default=0.0,
+        help="Extra seconds in the world before measuring (A/B only; evidence runs keep the PortWatch protocol)",
+    )
+    p.add_argument(
+        "--exe-name",
+        default=os.environ.get("PORTWATCH_EXE_NAME") or pw.DEFAULT_EXE_NAME,
+        help="Game process name for the PortWatch frame log and the RAM sampler (the build's exe_name; default vodka.exe)",
+    )
     p.add_argument("--fps-cap", type=int, default=60, help="Frame-rate cap (default: 60)")
     p.add_argument("--upscaler", default=None, choices=["off", "fsr", "xess", "dlss"])
     p.add_argument("--mode", default=None, choices=["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"])
@@ -183,6 +238,9 @@ def parse_args() -> argparse.Namespace:
         args.fg = preset_defaults[4]
     if args.preset == "portwatch-rt":
         args.capture_screenshots = True
+    if args.evidence_minutes < 0:
+        p.error("--evidence-minutes must not be negative")
+    args.exe_name = pw.safe_app_name(args.exe_name)
     if args.portwatch_evidence:
         if (args.preset, args.res, args.hdr, args.upscaler, args.mode, args.fg) != (
             "portwatch-rt", "--4k", "--hdr", "fsr", "quality", "off"
@@ -190,7 +248,19 @@ def parse_args() -> argparse.Namespace:
             p.error("--portwatch-evidence requires the 4K HDR10 portwatch-rt defaults and an overlay")
         if not shutil.which("mangohud"):
             p.error("--portwatch-evidence requires MangoHud")
+        if args.warmup_secs:
+            p.error("--warmup-secs is for A/B runs; evidence runs follow the PortWatch protocol unchanged")
+        if args.evidence_minutes and args.evidence_minutes * 60 < 70:
+            p.error("--evidence-minutes must give at least 70 s in the world (PortWatch logs need 60 s)")
+        args.frames = True
         args.settle_secs = max(args.settle_secs, 70 - args.spin_secs)
+    if args.frames and not shutil.which("mangohud"):
+        print("warning: --frames needs MangoHud; falling back to the layer's 5 s windows (proxy lows)", file=sys.stderr)
+        args.frames = False
+    if args.min_frame_secs is None:
+        args.min_frame_secs = pw.LOG_MIN_SECONDS if args.portwatch_evidence else 10.0
+    # Seconds after the spin phase to reach the asked session length.
+    args.roam_secs = max(0, int(round(args.evidence_minutes * 60)) - args.settle_secs - args.spin_secs)
     return args
 
 
@@ -212,11 +282,23 @@ def ms_to_fps(ms: float | None) -> float | None:
 
 
 def summarize_phase(lines: list[str]) -> dict:
+    """Summary of the layer's 5-second report windows in `lines`.
+
+    The lows here are proxies (no per-frame data): the 1% low is the median
+    of the windows' 99th-percentile present intervals and the 0.1% low the
+    95th percentile of the windows' longest intervals, so one hitch does not
+    decide it. A present-interval window counts only if the frame-rate line
+    after it shows the world (>= 500 draws/frame). merge_frames() replaces
+    them with true lows when MangoHud frames exist."""
     fps_vals, ms_vals, prep_vals, draws_vals, dropped_vals, making_vals = [], [], [], [], [], []
     med_vals, p95_vals, p99_vals, max_vals = [], [], [], []
+    dp95_vals, dmax_vals = [], []
     card_times = []
+    pending = None
     for raw_line in lines:
         line = ANSI_RE.sub("", raw_line)
+        if m := PRESENT_RE.search(line):
+            pending = m
         if m := FPS_RE.search(line):
             draws = int(m.group("draws"))
             if draws >= 500:
@@ -226,17 +308,22 @@ def summarize_phase(lines: list[str]) -> dict:
                 draws_vals.append(draws)
                 dropped_vals.append(int(m.group("dropped")))
                 making_vals.append(int(m.group("making")))
-        if m := PRESENT_RE.search(line):
-            med_vals.append(float(m.group("med")))
-            p95_vals.append(float(m.group("p95")))
-            p99_vals.append(float(m.group("p99")))
-            max_vals.append(float(m.group("max")))
+                if pending is not None:
+                    med_vals.append(float(pending.group("med")))
+                    p95_vals.append(float(pending.group("p95")))
+                    p99_vals.append(float(pending.group("p99")))
+                    max_vals.append(float(pending.group("max")))
+                    if pending.group("dp95") is not None:
+                        dp95_vals.append(float(pending.group("dp95")))
+                        dmax_vals.append(float(pending.group("dmax")))
+            pending = None
         if "LARP_CARD_TIMES" in line:
             card_times.append(line.strip())
     avg = lambda xs: round(sum(xs) / len(xs), 2) if xs else None
     med_ms = avg(med_vals)
     p95_ms = max(p95_vals) if p95_vals else None
-    p99_ms = max(p99_vals) if p99_vals else None
+    p99_ms = round(statistics.median(p99_vals), 2) if p99_vals else None
+    p999_ms = round(pw.percentile(max_vals, 95.0), 2) if max_vals else None
     worst_ms = max(max_vals) if max_vals else None
     return {
         "samples": len(fps_vals),
@@ -246,7 +333,10 @@ def summarize_phase(lines: list[str]) -> dict:
         "median_fps": ms_to_fps(med_ms),
         "p95_fps": ms_to_fps(p95_ms),
         "p1_low_fps": ms_to_fps(p99_ms),
-        "p01_low_fps": ms_to_fps(worst_ms),
+        "p01_low_fps": ms_to_fps(p999_ms),
+        "proxy_p1_low_fps": ms_to_fps(p99_ms),
+        "proxy_p01_low_fps": ms_to_fps(p999_ms),
+        "lows_source": "proxy",
         "avg_ms": avg(ms_vals),
         "avg_prep_ms": avg(prep_vals),
         "avg_draws": round(sum(draws_vals) / len(draws_vals)) if draws_vals else None,
@@ -256,8 +346,32 @@ def summarize_phase(lines: list[str]) -> dict:
         "p95_present_ms": p95_ms,
         "p99_present_ms": p99_ms,
         "worst_present_ms": worst_ms,
+        "window_delta_p95_ms": max(dp95_vals) if dp95_vals else None,
+        "window_delta_max_ms": max(dmax_vals) if dmax_vals else None,
         "card_times": card_times[-8:],
     }
+
+
+# Per-frame keys copied over a phase summary's proxies.
+FRAME_KEYS = (
+    "avg_fps", "avg_ms", "p1_low_fps", "p01_low_fps", "p1_pct_fps", "p01_pct_fps", "median_ms", "p99_ms", "p999_ms",
+    "worst_ms", "worst_at_secs", "delta_median_ms", "delta_p95_ms", "delta_max_ms", "spikes_50", "spikes_100", "cov",
+    "lows_source",
+)
+
+
+def merge_frames(summary: dict, frames: dict | None) -> dict:
+    """Overlay per-frame statistics on a phase summary. The window-based
+    average stays as `log_avg_fps`."""
+    if not frames:
+        return summary
+    summary["log_avg_fps"] = summary.get("avg_fps")
+    summary["log_avg_ms"] = summary.get("avg_ms")
+    for k in FRAME_KEYS:
+        summary[k] = frames.get(k)
+    summary["frames"] = frames.get("frames")
+    summary["frame_secs"] = frames.get("duration_secs")
+    return summary
 
 
 def _read_env_key(root: Path, key: str) -> str:
@@ -290,9 +404,69 @@ def _detect_git_meta(root: Path) -> dict[str, str]:
             text=True,
             timeout=3,
         ).stdout.strip()
+        dirty = bool(subprocess.run(
+            ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip())
     except Exception:
-        pass
-    return {"repo_url": FORK_REPO_URL, "git_commit": commit, "git_branch": branch}
+        dirty = None
+    return {"repo_url": FORK_REPO_URL, "git_commit": commit, "git_branch": branch, "git_dirty": dirty}
+
+
+def _proton_version(root: Path) -> str:
+    """The `version` file of PROTON_DIR (or the newest GE-Proton found)."""
+    pdir = _read_env_key(root, "PROTON_DIR")
+    cands = [Path(os.path.expandvars(os.path.expanduser(pdir)))] if pdir else []
+    if not cands:
+        for base in (Path.home() / ".local/share/Steam/compatibilitytools.d", Path.home() / ".steam/root/compatibilitytools.d"):
+            cands += sorted(base.glob("GE-Proton*"), reverse=True)
+    for cand in cands:
+        vf = cand / "version"
+        if vf.is_file():
+            try:
+                return vf.read_text(encoding="utf-8", errors="replace").strip().split()[-1]
+            except (OSError, IndexError):
+                pass
+    return ""
+
+
+def scrub_env(env: dict[str, str]) -> dict[str, str]:
+    """The allow-listed variables of the game's environment. Values that
+    look like paths become [PATH]; secrets-like names are dropped."""
+    out: dict[str, str] = {}
+    for k in sorted(env):
+        if not ENV_ALLOW_RE.match(k) or ENV_DENY_RE.search(k):
+            continue
+        v = env[k]
+        if "/" in v or "\\" in v or re.match(r"^[A-Za-z]:", v):
+            v = "[PATH]"
+        out[k] = v[:200]
+    return out
+
+
+def collect_meta(root: Path, env: dict[str, str], health: dict, hw: dict, git_meta: dict) -> dict:
+    """What a run ran on, for A/B reproducibility (no paths, no linux.env)."""
+    mango = ""
+    if shutil.which("mangohud"):
+        try:
+            mango = subprocess.run(["mangohud", "--version"], capture_output=True, text=True, timeout=3).stdout.strip()
+        except Exception:
+            pass
+    return {
+        "git_commit": git_meta.get("git_commit", ""),
+        "git_branch": git_meta.get("git_branch", ""),
+        "git_dirty": git_meta.get("git_dirty"),
+        "build_id": health.get("build_id", ""),
+        "proton": hw.get("proton", ""),
+        "proton_version": _proton_version(root),
+        "vkd3d_proton": health.get("vkd3d_version", ""),
+        "mesa": health.get("radv_driver", "") or hw.get("driver", ""),
+        "kernel": hw.get("kernel", ""),
+        "mangohud": mango,
+        "env": scrub_env(env),
+    }
 
 
 def detect_hardware(root: Path | None = None, log_health: dict | None = None) -> dict:
@@ -421,11 +595,14 @@ def parse_log_health(log_path: Path) -> dict:
     raw_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
     text = ANSI_RE.sub("", raw_text)
     lines = text.splitlines()
-    critical = sum(1 for l in lines if CRITICAL_RE.search(l))
+    critical_found = pw.critical_lines(lines)
+    critical = len(critical_found)
     untrans = sum(1 for l in lines if "shader: does not translate" in l)
     quad_miss = sum(1 for l in lines if "quad mask variant: none" in l)
     hdr_active = any("swap chain: HDR10" in l for l in lines)
-    fg_active = any("FSR frame generation: context made" in l for l in lines)
+    fg_active = any(pw.FG_ACTIVE_RE.search(l) for l in lines)
+    rt_on = any("host ray tracing: on" in l for l in lines)
+    no_host_device = any(NO_HOST_DEVICE in l for l in lines)
     build_id = "vodka-linux-amd"
     for l in lines:
         if m := re.search(r'build="([^"]+)"', l):
@@ -448,10 +625,13 @@ def parse_log_health(log_path: Path) -> dict:
             break
     return {
         "critical_errors": critical,
+        "critical_first": [pw.short_line(l) for l in critical_found[:3]],
         "untranslated_shaders": untrans,
         "quad_mask_missing": quad_miss,
         "hdr_active": hdr_active,
         "fg_active": fg_active,
+        "rt_on": rt_on,
+        "no_host_device": no_host_device,
         "build_id": build_id,
         "mip_bias": mip_bias,
         "vkd3d_version": vkd3d_version,
@@ -512,52 +692,60 @@ def update_status_fps(overall: dict, path_label: str) -> None:
         print(f"warning: could not update status file {path}: {e}", file=sys.stderr)
 
 
-def mango_frames(path: Path, world_offset: int = 0, dest: Path | None = None) -> dict:
-    header_bytes = bytearray()
-    with path.open("rb") as fh:
-        for line in iter(fh.readline, b""):
-            header_bytes.extend(line)
-            header = next(csv.reader([line.decode("utf-8", errors="replace")]))
-            if {"frametime", "elapsed"} <= set(header):
-                break
-        else:
-            return {}
-        if world_offset > fh.tell():
-            fh.seek(world_offset - 1)
-            if fh.read(1) != b"\n":
-                fh.readline()
-        payload = fh.read()
-    # MangoHud flushes completed rows as it writes them. Omit a trailing
-    # partial row if the game exited while it was writing.
-    payload = payload[:payload.rfind(b"\n") + 1]
-    rows = csv.reader(io.StringIO(payload.decode("utf-8", errors="replace")))
-    frametime, elapsed = header.index("frametime"), header.index("elapsed")
-    samples = []
-    for row in rows:
+def mango_split(mango_dir: Path, marks: dict[str, dict[Path, int]], min_secs: float) -> dict:
+    """Pick the MangoHud CSV with the most in-world rows and split it by the
+    file sizes taken at each phase start ("static", "spin", "roam") and at
+    the end of the measured window ("end")."""
+    if "static" not in marks:
+        return {"why": "the measured window never started (no world entry)"}
+    best: dict = {}
+    for csv_path in sorted(mango_dir.glob("*.csv")):
         try:
-            ms, ns = float(row[frametime]), int(row[elapsed])
-        except (ValueError, IndexError):
+            log = pw.read_mangohud(csv_path)
+        except OSError:
             continue
-        if ms > 0 and math.isfinite(ms) and ns >= 0:
-            samples.append((ns, ms))
-    if not samples:
-        return {}
-    duration = (samples[-1][0] - samples[0][0]) / 1e9
-    if duration < 60:
-        return {}
-    slowest = sorted((ms for _, ms in samples), reverse=True)
-    avg_ms = statistics.fmean(slowest)
-    if dest is not None:
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(header_bytes + payload)
-    return {
-        "duration_secs": round(duration, 3),
-        "frames": len(samples),
-        "avg_fps": round(1000 / avg_ms, 2),
-        "avg_ms": round(avg_ms, 2),
-        "p1_low_fps": round(1000 / statistics.fmean(slowest[:math.ceil(len(slowest) * .01)]), 2),
-        "p01_low_fps": round(1000 / statistics.fmean(slowest[:math.ceil(len(slowest) * .001)]), 2),
-    }
+        if log is None:
+            continue
+        # A file made after a mark started after it: all its rows follow it.
+        pts: list[tuple[str, int | None]] = [
+            (ph, marks[ph].get(csv_path, 0)) for ph in ("static", "spin", "roam", "end") if ph in marks
+        ]
+        if pts[-1][0] != "end":
+            pts.append(("end", None))
+        overall = pw.frames_between(log, pts[0][1] or 0, pts[-1][1])
+        if len(overall) > len(best.get("overall", [])):
+            phases = {pts[i][0]: pw.frames_between(log, pts[i][1] or 0, pts[i + 1][1]) for i in range(len(pts) - 1)}
+            best = {"csv": csv_path.name, "log": log, "overall": overall, "phases": phases,
+                    "start": pts[0][1] or 0, "end": pts[-1][1]}
+    if not best:
+        return {"why": "MangoHud wrote no in-world frames"}
+    secs = pw.span_secs(best["overall"])
+    best["span_secs"] = round(secs, 3)
+    best["overall_ok"] = secs >= min_secs and len(best["overall"]) >= 2
+    if not best["overall_ok"]:
+        best["why"] = f"{len(best['overall'])} in-world MangoHud frames over {secs:.1f} s (needs {min_secs:.0f} s)"
+    return best
+
+
+def roam_sticks(kind: str, t: float) -> tuple[int, int]:
+    """(left stick Y, right stick X) for the walk-around phase: walk forward
+    7 s, turn the camera 2 s, stand 3 s, so the character keeps moving under
+    control and stays near the start."""
+    if kind == "spin":
+        return 0, 22000
+    if kind == "still":
+        return 0, 0
+    cyc = t % 12.0
+    return (-30000 if cyc < 7.0 else 0), (14000 if 7.0 <= cyc < 9.0 else 0)
+
+
+def no_device_hint() -> str:
+    return (
+        "error: the layer has no host D3D12 device ('host device: no D3D12 device'), so FSR, ray tracing and the "
+        "copies back cannot run. Wine's builtin d3d12 was loaded instead of vkd3d-proton: the DLL overrides need "
+        "d3d12=n;d3d12core=n and the prefix's system32 d3d12.dll/d3d12core.dll must be vkd3d-proton's "
+        "(set VKD3D_DLL_DIR, or bootstrap the prefix with Proton's own script)."
+    )
 
 
 def main() -> int:
@@ -602,28 +790,36 @@ def main() -> int:
         cmd.append("--card-times")
 
     mango_tmp = None
-    mango_world_offsets = {}
-    if args.portwatch_evidence:
+    mango_dir: Path | None = None
+    if args.frames:
         mango_tmp = tempfile.TemporaryDirectory(prefix="vodka_mango_")
         mango_dir = Path(mango_tmp.name)
         config = mango_dir / "MangoHud.conf"
-        config.write_text(
-            (root / "config" / "mangohud.conf").read_text(encoding="utf-8")
-            + f"\noutput_folder={mango_dir}\nautostart_log=1\nlog_interval=0\n",
-            encoding="utf-8",
-        )
+        extra = f"\noutput_folder={mango_dir}\nautostart_log=1\nlog_interval=0\n"
+        if not args.portwatch_evidence:
+            # A/B runs: log every frame without drawing MangoHud's HUD.
+            extra += "no_display\n"
+        config.write_text((root / "config" / "mangohud.conf").read_text(encoding="utf-8") + extra, encoding="utf-8")
         env.pop("MANGOHUD_CONFIG", None)
         env["MANGOHUD_CONFIGFILE"] = str(config)
+        cmd.append("--hud")
+    if args.portwatch_evidence:
         env["LARP_CAPTURE_SCENE"] = "0"
         env["LARP_PERF_OVERLAY"] = "1"
-        cmd.append("--hud")
 
     started_at = int(time.time())
     print(f"==> Starting auto-bench (preset={args.preset}): {' '.join(cmd)}")
+    if args.roam_secs:
+        print(f"==> Session: {args.settle_secs}s static + {args.spin_secs}s spin + {args.roam_secs}s {args.roam} in the world")
     proc = subprocess.Popen(cmd, env=env, start_new_session=True)
 
+    gpu = pw.GpuSampler()
+    ram = pw.ProcessRamSampler(args.exe_name, session=proc.pid)
+    samples: list[dict] = []
+    last_sample = 0.0
     static_lines: list[str] = []
     spin_lines: list[str] = []
+    roam_lines: list[str] = []
     pipelines_ready = False
     pipelines_drained = False
     phases_built_at: float | None = None
@@ -634,9 +830,26 @@ def main() -> int:
     phase = "boot"
     phase_start = time.monotonic()
     start = phase_start
+    warm_ready_at: float | None = None
     exit_code = 0
+    fatal = ""
     static_cap_done = False
     spin_cap_done = False
+    roam_cap_done = False
+    last_sticks = (0, 0)
+    marks: dict[str, dict[Path, int]] = {}
+    phase_times: dict[str, float] = {}
+
+    def mark(name: str, at: float) -> None:
+        phase_times[name] = round(at - start, 2)
+        if mango_dir is not None:
+            sizes: dict[Path, int] = {}
+            for p in mango_dir.glob("*.csv"):
+                try:
+                    sizes[p] = p.stat().st_size
+                except OSError:
+                    pass
+            marks[name] = sizes
 
     try:
         while True:
@@ -650,6 +863,10 @@ def main() -> int:
                 print(f"==> Timeout ({args.timeout}s) waiting for world entry")
                 break
 
+            if now - last_sample >= 1.0:
+                last_sample = now
+                samples.append({"t": round(now - start, 2), "phase": phase, **gpu.sample(), **ram.sample()})
+
             if log_path.exists():
                 with log_path.open("r", encoding="utf-8", errors="replace") as f:
                     f.seek(pos)
@@ -659,6 +876,8 @@ def main() -> int:
                 chunk = ""
 
             for line in chunk.splitlines():
+                if NO_HOST_DEVICE in line:
+                    fatal = "no host D3D12 device"
                 if not pipelines_drained and any(s in line for s in PIPELINES_DRAINED):
                     pipelines_drained = True
                     print(f"[{now - start:6.1f}s] Startup pipeline queue drained.")
@@ -672,11 +891,18 @@ def main() -> int:
                         # is over, so its bursts stay out of the 1%/0.1% lows.
                         phase = "warm"
                         phase_start = now
+                        phase_times["world"] = round(now - start, 2)
                         print(f"[{now - start:6.1f}s] Entered world ({draws} draws/frame).")
                 if phase == "static":
                     static_lines.append(line)
                 elif phase == "spin":
                     spin_lines.append(line)
+                elif phase == "roam":
+                    roam_lines.append(line)
+
+            if fatal:
+                print(no_device_hint(), file=sys.stderr)
+                break
 
             if not pipelines_ready and (
                 pipelines_drained
@@ -686,13 +912,17 @@ def main() -> int:
                 print(f"[{now - start:6.1f}s] Pipelines ready; tapping A/Enter to enter world...")
 
             if phase == "warm" and (pipelines_drained or now - phase_start >= DRAIN_WAIT_SECS):
-                if mango_tmp:
-                    mango_world_offsets = {p: p.stat().st_size for p in mango_dir.glob("*.csv")}
-                if not pipelines_drained:
-                    print(f"[{now - start:6.1f}s] No drained line {DRAIN_WAIT_SECS:.0f}s after world entry; measuring anyway.")
-                phase = "static"
-                phase_start = now
-                print(f"[{now - start:6.1f}s] Starting {args.settle_secs}s static baseline...")
+                if warm_ready_at is None:
+                    warm_ready_at = now
+                    if not pipelines_drained:
+                        print(f"[{now - start:6.1f}s] No drained line {DRAIN_WAIT_SECS:.0f}s after world entry; measuring anyway.")
+                    if args.warmup_secs:
+                        print(f"[{now - start:6.1f}s] Warming up {args.warmup_secs:.0f}s before measuring...")
+                if now - warm_ready_at >= args.warmup_secs:
+                    phase = "static"
+                    phase_start = now
+                    mark("static", now)
+                    print(f"[{now - start:6.1f}s] Starting {args.settle_secs}s static baseline...")
 
             if pipelines_ready and not in_world and now - last_tap >= 2.5:
                 pad.tap_key(BTN_SOUTH, 0.1)
@@ -710,6 +940,7 @@ def main() -> int:
                 if now - phase_start >= args.settle_secs:
                     phase = "spin"
                     phase_start = now
+                    mark("spin", now)
                     print(f"[{now - start:6.1f}s] Starting {args.spin_secs}s 360° camera-spin phase (ABS_RX=22000)...")
                     for step in (6000, 14000, 22000):
                         pad.set_abs(ABS_RX, step)
@@ -722,11 +953,42 @@ def main() -> int:
                 if now - phase_start >= args.spin_secs:
                     pad.set_abs(ABS_RX, 0)
                     print(f"[{now - start:6.1f}s] Camera-spin complete.")
+                    if args.roam_secs <= 0:
+                        mark("end", now)
+                        break
+                    phase = "roam"
+                    phase_start = now
+                    last_status = now
+                    mark("roam", now)
+                    print(f"[{now - start:6.1f}s] Starting {args.roam_secs}s {args.roam} phase...")
+                else:
+                    pad.set_abs(ABS_RX, 22000)
+            elif phase == "roam":
+                t = now - phase_start
+                if cap_dir and not roam_cap_done and t >= args.roam_secs / 2.0:
+                    (cap_dir / "now").touch()
+                    roam_cap_done = True
+                    print(f"[{now - start:6.1f}s] Triggered walk-around 4K screenshot capture...")
+                if t >= args.roam_secs:
+                    pad.set_abs(ABS_Y, 0)
+                    pad.set_abs(ABS_RX, 0)
+                    mark("end", now)
+                    print(f"[{now - start:6.1f}s] Session complete.")
                     break
-                pad.set_abs(ABS_RX, 22000)
+                sticks = roam_sticks(args.roam, t)
+                if sticks != last_sticks:
+                    pad.set_abs(ABS_Y, sticks[0])
+                    pad.set_abs(ABS_RX, sticks[1])
+                    last_sticks = sticks
+                if now - last_status >= 30.0:
+                    print(f"[{now - start:6.1f}s] {args.roam}: {t:.0f}/{args.roam_secs}s")
+                    last_status = now
 
             time.sleep(0.25)
     finally:
+        if "static" in phase_times and "end" not in phase_times:
+            mark("end", time.monotonic())
+        pad.set_abs(ABS_Y, 0)
         pad.set_abs(ABS_RX, 0)
         if proc.poll() is None:
             try:
@@ -763,30 +1025,121 @@ def main() -> int:
                 saved_shots.append(str(dst))
         shutil.rmtree(cap_dir, ignore_errors=True)
 
-    mango = {}
-    if mango_tmp:
-        for csv_path in sorted(mango_dir.glob("*.csv")):
-            dest = shot_dir / "mangohud-frames.csv"
-            if mango := mango_frames(csv_path, mango_world_offsets.get(csv_path, 0), dest):
-                mango["path"] = str(dest)
-                break
+    # Per-frame data: the raw MangoHud rows of the measured window are kept
+    # (beside the report, or in the evidence folder).
+    split: dict = {}
+    raw_frames_path = ""
+    if mango_dir is not None:
+        split = mango_split(mango_dir, marks, args.min_frame_secs)
+        if split.get("log") is not None and split.get("overall"):
+            if args.portwatch_evidence:
+                raw = shot_dir / "mangohud-frames.csv"
+            else:
+                raw = Path(args.report).with_name(Path(args.report).stem + ".mangohud.csv")
+            raw.parent.mkdir(parents=True, exist_ok=True)
+            raw.write_bytes(split["log"].preamble + split["log"].payload(split["start"], split["end"]))
+            raw_frames_path = str(raw)
+        if split.get("why"):
+            print(f"warning: per-frame statistics unavailable: {split['why']}", file=sys.stderr)
+    frame_stats: dict[str, dict] = {}
+    if split.get("overall_ok"):
+        frame_stats["overall"] = pw.frame_stats([f.ms for f in split["overall"]])
+        for ph, fr in split["phases"].items():
+            if fr:
+                frame_stats[ph] = pw.frame_stats([f.ms for f in fr])
+    mango_mem = pw.mango_memory(split.get("overall") or [])
+    mango: dict = {}
+    if split.get("overall_ok"):
+        fo = frame_stats["overall"]
+        mango = {
+            "duration_secs": split["span_secs"],
+            "frames": fo["frames"],
+            "avg_fps": fo["avg_fps"],
+            "avg_ms": fo["avg_ms"],
+            "p1_low_fps": fo["p1_low_fps"],
+            "p01_low_fps": fo["p01_low_fps"],
+            "path": raw_frames_path,
+        }
+    if mango_tmp is not None:
         mango_tmp.cleanup()
 
-    static_sum = summarize_phase(static_lines)
-    spin_sum = summarize_phase(spin_lines)
+    static_sum = merge_frames(summarize_phase(static_lines), frame_stats.get("static"))
+    spin_sum = merge_frames(summarize_phase(spin_lines), frame_stats.get("spin"))
+    roam_sum = merge_frames(summarize_phase(roam_lines), frame_stats.get("roam")) if args.roam_secs else None
+    # Combined performance summary across the measured window
+    overall = merge_frames(summarize_phase(static_lines + spin_lines + roam_lines), frame_stats.get("overall"))
+
     health = parse_log_health(log_path)
     hw = detect_hardware(root=root, log_health=health)
     git_meta = _detect_git_meta(root)
+    meta = collect_meta(root, env, health, hw, git_meta)
+    log_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+    conformance = pw.portwatch_conformance(log_text, args.preset) if args.preset == pw.PORTWATCH_PRESET else None
 
-    # Combined performance summary across static + spin
-    all_lines = static_lines + spin_lines
-    overall = summarize_phase(all_lines)
+    t_static, t_end, t_world = phase_times.get("static"), phase_times.get("end"), phase_times.get("world")
+    gpu_window = pw.summarize_samples(samples, t_static, t_end) if t_static is not None else {}
+    gpu_run = pw.summarize_samples(samples)
+    memory = pw.memory_for_report(gpu_window, mango_mem)
+    memory["vram_total_gib"] = round(gpu.vram_total_mb / 1024.0, 2) if gpu.vram_total_mb else None
+    measured_secs = round(t_end - t_static, 1) if t_static is not None and t_end is not None else 0.0
+    in_world_secs = round(t_end - t_world, 1) if t_world is not None and t_end is not None else 0.0
+
+    frame_log: dict | None = None
+    if args.portwatch_evidence:
+        if not conformance or not conformance["ok"]:
+            frame_log = {"ok": False, "why": "the run does not follow PortWatch's settings rule: "
+                         + "; ".join((conformance or {}).get("failures", []))}
+        elif not split.get("overall_ok"):
+            frame_log = {"ok": False, "why": split.get("why") or "no MangoHud frames"}
+        else:
+            frame_log = pw.export_presentmon(split["overall"], shot_dir / "portwatch-frames.csv", args.exe_name)
+
+    problems: list[str] = []
+    if args.portwatch_evidence:
+        if not mango:
+            problems.append(split.get("why") or "no in-world MangoHud frames")
+        if not saved_shots:
+            problems.append("no 3840x2160 screenshots")
+        if not health["hdr_active"]:
+            problems.append("HDR10 swap chain not active")
+        if health["untranslated_shaders"]:
+            problems.append(f"{health['untranslated_shaders']} untranslated shader(s)")
+        if not (static_sum["samples"] and spin_sum["samples"]):
+            problems.append("no in-world frame-rate windows in the static or spin phase")
+        if exit_code != 0:
+            problems.append(f"the game exited with code {exit_code}")
+        if fatal:
+            problems.append(fatal)
+        if conformance and not conformance["ok"]:
+            problems += [f"PortWatch rule: {f}" for f in conformance["failures"]]
+        elif frame_log and not frame_log.get("ok"):
+            problems.append(f"frame log: {frame_log.get('why')}")
+        if args.evidence_minutes and measured_secs < args.evidence_minutes * 60 - 2:
+            problems.append(f"{measured_secs:.0f} s measured in the world, {args.evidence_minutes * 60:.0f} s asked")
+    evidence_ok = not problems
+    if frame_log and frame_log.get("ok") and not evidence_ok:
+        # Evidence that fails a check is not exported.
+        Path(frame_log["path"]).unlink(missing_ok=True)
+        frame_log = {"ok": False, "why": "the evidence run failed: " + "; ".join(problems), "exe_name": frame_log.get("exe_name")}
+
+    portwatch = {
+        "exe_name": args.exe_name,
+        "conformance": conformance,
+        "frame_log": frame_log,
+        "in_world_secs": in_world_secs,
+        "measured_secs": measured_secs,
+        "full_weight": in_world_secs >= pw.FULL_WEIGHT_SECS,
+        "evidence_minutes": args.evidence_minutes,
+        "roam": args.roam if args.roam_secs else None,
+    }
+
     report = {
         "run_id": run_id,
         "preset": args.preset,
         "repo_url": git_meta["repo_url"],
         "git_commit": git_meta["git_commit"],
         "git_branch": git_meta["git_branch"],
+        "git_dirty": git_meta["git_dirty"],
         "res": args.res,
         "hdr": args.hdr,
         "upscaler": args.upscaler,
@@ -795,25 +1148,33 @@ def main() -> int:
         "fps_cap": args.fps_cap,
         "overlay": not args.no_overlay,
         "in_world": in_world,
+        "fatal": fatal,
         "screenshots": saved_shots,
         "hardware": hw,
         "health": health,
+        "meta": meta,
         "mangohud": mango,
+        "frames_path": raw_frames_path,
         "overall": overall,
         "static": static_sum,
         "spin": spin_sum,
+        "roam": roam_sum,
+        "frames": frame_stats,
+        "memory": memory,
+        "gpu": gpu_window,
+        "gpu_run": gpu_run,
+        "session": {"phase_times": phase_times, "settle_secs": args.settle_secs, "spin_secs": args.spin_secs,
+                    "roam_secs": args.roam_secs, "warmup_secs": args.warmup_secs},
+        "portwatch": portwatch,
+        "evidence_problems": problems,
+        "gpu_samples": samples,
     }
     Path(args.report).write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    evidence_ok = not args.portwatch_evidence or bool(
-        mango and saved_shots and health["hdr_active"] and not health["fg_active"]
-        and not health["critical_errors"] and not health["untranslated_shaders"]
-        and static_sum["samples"] and spin_sum["samples"] and exit_code == 0
-    )
     if not evidence_ok:
-        print("error: PortWatch evidence requires a clean HDR10 run, 4K screenshots and at least 60 seconds of MangoHud frames", file=sys.stderr)
+        print("error: PortWatch evidence refused: " + "; ".join(problems), file=sys.stderr)
     if in_world and evidence_ok:
-        performance = mango or overall
+        performance = overall
         lab_log = log_path
         if args.portwatch_evidence:
             lab_log = shot_dir / "play.log"
@@ -827,18 +1188,22 @@ def main() -> int:
             "repo_url": git_meta["repo_url"],
             "git_commit": git_meta["git_commit"],
             "git_branch": git_meta["git_branch"],
+            "git_dirty": git_meta["git_dirty"],
             "hardware": hw,
+            "meta": meta,
             "settings_summary": {
                 "console": "series-x",
                 "resolution": "4K (3840x2160)" if args.res == "--4k" else "1440p (2560x1440)",
                 "display": "HDR10" if health["hdr_active"] else "SDR",
                 "upscaler": f"{args.upscaler.upper()} {args.mode.title()}",
                 "frame_gen": "FSR 3.1.6 (2x)" if args.fg != "off" else "Off",
-                "ray_tracing": "HW-RT",
+                "ray_tracing": "HW-RT" if health["rt_on"] else "Off",
             },
             "performance": {
                 "source": "mangohud-frames" if mango else "vodka-autobench",
-                "session_duration_secs": mango.get("duration_secs", ended_at - started_at),
+                "lows_source": performance.get("lows_source"),
+                "session_duration_secs": mango.get("duration_secs", measured_secs or ended_at - started_at),
+                "in_world_secs": in_world_secs,
                 "avg_fps": performance["avg_fps"],
                 "p1_low_fps": performance["p1_low_fps"],
                 "p01_low_fps": performance["p01_low_fps"],
@@ -847,15 +1212,20 @@ def main() -> int:
                 "avg_frametime_ms": performance["avg_ms"],
                 "cpu_submit_ms": overall["avg_prep_ms"],
                 "avg_draws_per_frame": overall["avg_draws"],
+                "frame_stability": {k: performance.get(k) for k in (
+                    "delta_p95_ms", "delta_max_ms", "spikes_50", "spikes_100", "worst_ms", "worst_at_secs", "cov")},
                 "static": static_sum,
                 "spin": spin_sum,
+                "roam": roam_sum,
             },
+            "memory": memory,
             "stability": {
                 "exit_code": exit_code,
                 "critical_errors": health["critical_errors"],
                 "untranslated_shaders": health["untranslated_shaders"],
                 "quad_mask_missing": health["quad_mask_missing"],
             },
+            "portwatch": portwatch,
             "attachments": {
                 "screenshots": saved_shots,
                 "has_4k_evidence": len(saved_shots) > 0,
@@ -864,6 +1234,8 @@ def main() -> int:
         }
         if mango:
             lab_record["attachments"]["mangohud"] = mango
+        if frame_log and frame_log.get("ok"):
+            lab_record["attachments"]["portwatch_frames"] = frame_log["path"]
         update_status_fps(performance, os.environ.get("VODKA_BACKEND", "wine+vkd3d"))
         # Experiment harnesses set VODKA_LAB_RECORD=0 so A/B runs do not push the
         # user's real PortWatch runs out of the 50-entry history.
@@ -874,7 +1246,12 @@ def main() -> int:
             print(f"==> Lab run {run_id} not recorded (VODKA_LAB_RECORD=0)")
 
     print("==> Auto-Bench Report:")
-    print(json.dumps(report, indent=2))
+    print(json.dumps({k: v for k, v in report.items() if k != "gpu_samples"}, indent=2))
+    if frame_log and frame_log.get("ok"):
+        print(f"==> PortWatch frame log: {frame_log['path']} (Application={frame_log['exe_name']}); "
+              "submit it with a report at https://portwatch-vi.xyz/lab/#report")
+        for w in frame_log.get("warnings", []):
+            print(f"    note: {w}")
     return 0 if in_world and evidence_ok else 1
 
 

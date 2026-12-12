@@ -2,18 +2,29 @@
 """A/B benchmark harness for vodka-linux-amd layer experiments.
 
 Runs `scripts/auto-bench.py` several times for one configuration (an env-var
-set), aggregates avg FPS / 1% low / 0.1% low (overall, static, spin) plus the
-LARP_CARD_TIMES queue counters when profiling, and compares configurations
-with a simple noise test (|delta| > 2 x combined standard error).
+set), aggregates per phase (overall, static, spin) the average FPS, true
+1 % / 0.1 % lows and stability numbers from MangoHud's per-frame log
+(frame-to-frame delta p95/max, spikes > 50 / 100 ms), GPU memory (VRAM
+peak and slope, GTT peak, game-process RAM) and the GPU's temperature and
+clock, plus the LARP_CARD_TIMES queue counters when profiling. Every run
+keeps its per-frame CSV (runN.mangohud.csv) and its metadata (commit and
+dirty flag, Proton, vkd3d-proton, Mesa, kernel, scrubbed env).
+
+`ab` interleaves two configurations (ABAB...) so drift (temperature,
+background load, shader caches) hits both alike; `compare` uses Welch's
+t-test.
 
 Experiment runs are not added to the PortWatch Lab history
 (VODKA_LAB_RECORD=0), so real runs are never pushed out of lab_runs.json.
 
 Examples:
   scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
-  scripts/ab-bench.py run --label ntsync --runs 3 --preset portwatch-rt --env PROTON_USE_NTSYNC=1
-  scripts/ab-bench.py compare base ntsync
+  scripts/ab-bench.py ab --label-a base --label-b dstorage5 --env-b LARP_DSTORAGE_WORKERS=5 --runs 3
+  scripts/ab-bench.py compare base dstorage5
   scripts/ab-bench.py list
+
+Note: PROTON_* variables do nothing here (run-linux.sh runs Proton's wine
+directly, not the `proton` script); use the WINE* equivalents.
 """
 
 from __future__ import annotations
@@ -31,9 +42,23 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local" / "state") / "vodka-linux-amd" / "ab-bench"
+SCHEMA = 2
 
-METRICS = ["avg_fps", "p1_low_fps", "p01_low_fps", "avg_ms", "avg_prep_ms"]
+METRICS = [
+    "avg_fps", "p1_low_fps", "p01_low_fps", "avg_ms", "avg_prep_ms",
+    "delta_p95_ms", "delta_max_ms", "spikes_50", "spikes_100", "worst_ms",
+]
+# Higher is better for these; lower for the rest.
+HIGHER_BETTER = {"avg_fps", "p1_low_fps", "p01_low_fps"}
 PHASES = ["overall", "static", "spin"]
+# Memory/thermal numbers of each run's measured window (auto-bench "gpu"
+# section, MB unless named otherwise).
+GPU_METRICS = [
+    "vram_peak_mb", "vram_median_mb", "vram_slope_mb_min", "gtt_peak_mb", "rss_peak_mb",
+    "gpu_temp_max_c", "sclk_mean_mhz", "gpu_busy_mean_pct",
+]
+META_KEYS = ["git_commit", "git_dirty", "proton_version", "vkd3d_proton", "mesa", "kernel"]
+COMPARE_METRICS = ["avg_fps", "p1_low_fps", "p01_low_fps", "delta_p95_ms", "spikes_50"]
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 CARD_RES = {
@@ -59,7 +84,71 @@ def card_counters(log_text: str, last: int = 3) -> dict[str, float]:
     return {k: statistics.fmean(v[-last:]) for k, v in found.items() if v}
 
 
-def run_once(args: argparse.Namespace, env: dict[str, str], out_dir: Path, idx: int) -> dict | None:
+# ---------------------------------------------------------------------------
+# Welch's t-test (no SciPy): two-sided p from the regularised incomplete beta.
+# ---------------------------------------------------------------------------
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction for the incomplete beta function (Lentz)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 300):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        d = 1.0 / (d if abs(d) > tiny else tiny)
+        c = 1.0 + aa / c
+        c = c if abs(c) > tiny else tiny
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < 3e-12:
+            break
+    return h
+
+
+def betai(a: float, b: float, x: float) -> float:
+    """Regularised incomplete beta I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    lbt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x)
+    if x < (a + 1.0) / (a + b + 2.0):
+        return math.exp(lbt) * _betacf(a, b, x) / a
+    return 1.0 - math.exp(lbt) * _betacf(b, a, 1.0 - x) / b
+
+
+def welch(x: dict, y: dict) -> tuple[float, float, float] | None:
+    """(t, df, two-sided p) for two {mean, sd, n} cells; None if n < 2."""
+    if min(x["n"], y["n"]) < 2:
+        return None
+    vx, vy = x["sd"] ** 2 / x["n"], y["sd"] ** 2 / y["n"]
+    se2 = vx + vy
+    d = y["mean"] - x["mean"]
+    if se2 <= 0:
+        return (math.inf if d else 0.0), float(x["n"] + y["n"] - 2), (0.0 if d else 1.0)
+    t = d / math.sqrt(se2)
+    df = se2 ** 2 / (vx ** 2 / (x["n"] - 1) + vy ** 2 / (y["n"] - 1)) if (vx or vy) else float(x["n"] + y["n"] - 2)
+    p = betai(df / 2.0, 0.5, df / (df + t * t))
+    return t, df, p
+
+
+# ---------------------------------------------------------------------------
+# Running
+# ---------------------------------------------------------------------------
+
+
+def run_once(args: argparse.Namespace, env: dict[str, str], out_dir: Path, idx: int, label: str, slot: str) -> dict | None:
     report = out_dir / f"run{idx}.json"
     log = out_dir / f"run{idx}.log"
     cmd = [sys.executable, "-u", str(ROOT / "scripts" / "auto-bench.py"), "--preset", args.preset,
@@ -69,21 +158,40 @@ def run_once(args: argparse.Namespace, env: dict[str, str], out_dir: Path, idx: 
         cmd.append("--profile")
     if args.no_overlay:
         cmd.append("--no-overlay")
-    print(f"  run {idx + 1}/{args.runs}: {' '.join(cmd[2:4])} ...", flush=True)
+    if not args.no_frames:
+        cmd += ["--frames", "--min-frame-secs", str(args.min_frame_secs)]
+    if args.warmup_secs:
+        cmd += ["--warmup-secs", str(args.warmup_secs)]
+    print(f"  {label} run {slot}: {' '.join(cmd[2:4])} ...", flush=True)
+    t0 = time.time()
+    report.unlink(missing_ok=True)
     with (out_dir / f"run{idx}.out").open("w") as fh:
         rc = subprocess.call(cmd, env=env, stdout=fh, stderr=subprocess.STDOUT)
     if not report.exists():
-        print(f"  run {idx + 1}: no report (exit {rc})")
+        print(f"  {label} run {slot}: no report (exit {rc})")
         return None
     r = json.loads(report.read_text())
-    res = {ph: {m: (r.get(ph) or {}).get(m) for m in METRICS} for ph in PHASES}
+    res: dict = {ph: {m: (r.get(ph) or {}).get(m) for m in METRICS} for ph in PHASES}
+    for ph in PHASES:
+        res[ph]["lows_source"] = (r.get(ph) or {}).get("lows_source", "proxy-legacy")
     res["health"] = r.get("health", {})
+    res["gpu"] = {m: (r.get("gpu") or {}).get(m) for m in GPU_METRICS}
+    res["memory"] = r.get("memory", {})
+    res["meta"] = r.get("meta", {})
+    res["frames_path"] = r.get("frames_path", "")
+    res["started"] = int(t0)
+    res["load1"] = round(os.getloadavg()[0], 2)
     res["card"] = card_counters(log.read_text(errors="replace")) if args.profile and log.exists() else {}
     ok = r.get("overall", {}).get("avg_fps") is not None
-    print(f"  run {idx + 1}: avg {res['overall']['avg_fps']} | 1% {res['overall']['p1_low_fps']} | "
-          f"0.1% {res['overall']['p01_low_fps']} | critical {res['health'].get('critical_errors')}"
-          + ("" if ok else " (did not reach the world)"))
+    o = res["overall"]
+    print(f"  {label} run {slot}: avg {o['avg_fps']} | 1% {o['p1_low_fps']} | 0.1% {o['p01_low_fps']} ({o['lows_source']}) | "
+          f"d95 {o['delta_p95_ms']} | >50ms {o['spikes_50']} | VRAM peak {res['gpu'].get('vram_peak_mb')} MB | "
+          f"critical {res['health'].get('critical_errors')}" + ("" if ok else " (did not reach the world)"))
     return res if ok else None
+
+
+def _cell(vals: list[float]) -> dict:
+    return {"mean": statistics.fmean(vals), "sd": statistics.stdev(vals) if len(vals) > 1 else 0.0, "n": len(vals)}
 
 
 def aggregate(runs: list[dict]) -> dict:
@@ -93,42 +201,110 @@ def aggregate(runs: list[dict]) -> dict:
         for m in METRICS:
             vals = [r[ph][m] for r in runs if r[ph].get(m) is not None]
             if vals:
-                agg[ph][m] = {"mean": statistics.fmean(vals), "sd": statistics.stdev(vals) if len(vals) > 1 else 0.0, "n": len(vals)}
+                agg[ph][m] = _cell(vals)
+        agg[ph]["lows_source"] = sorted({r[ph].get("lows_source") or "proxy-legacy" for r in runs})
+    agg["gpu"] = {}
+    for m in GPU_METRICS:
+        vals = [r.get("gpu", {}).get(m) for r in runs]
+        vals = [v for v in vals if v is not None]
+        if vals:
+            agg["gpu"][m] = _cell(vals)
     keys = sorted({k for r in runs for k in r.get("card", {})})
     agg["card"] = {k: statistics.fmean([r["card"][k] for r in runs if k in r["card"]]) for k in keys}
     agg["critical_errors"] = max((r["health"].get("critical_errors") or 0) for r in runs)
     return agg
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    out_dir = STATE / args.label
-    out_dir.mkdir(parents=True, exist_ok=True)
+def common_meta(runs: list[dict]) -> dict:
+    """Metadata shared by every run; differing keys list their values."""
+    out: dict = {}
+    for k in META_KEYS:
+        vals = sorted({json.dumps(r.get("meta", {}).get(k)) for r in runs})
+        out[k] = json.loads(vals[0]) if len(vals) == 1 else [json.loads(v) for v in vals]
+    return out
+
+
+def base_env(label: str) -> dict[str, str]:
     env = os.environ.copy()
     env["VODKA_LAB_RECORD"] = "0"
-    env["VODKA_BACKEND"] = f"ab:{args.label}"
+    env["VODKA_BACKEND"] = f"ab:{label}"
+    return env
+
+
+def parse_env(pairs: list[str]) -> dict[str, str]:
     extra = {}
-    for kv in args.env:
-        k, _, v = kv.partition("=")
-        env[k] = v
+    for kv in pairs:
+        k, sep, v = kv.partition("=")
+        if not sep or not k:
+            raise SystemExit(f"error: --env expects KEY=VALUE, got {kv!r}")
         extra[k] = v
-    print(f"==> {args.label}: {args.runs} x {args.preset} env={extra or '{}'}")
-    runs = []
-    for i in range(args.runs):
+    return extra
+
+
+def run_series(args: argparse.Namespace, plan: list[tuple[str, dict[str, str]]], order: list[int]) -> dict[str, list[dict]]:
+    """Run plan[i] for each i in order (one run each), cooling down between."""
+    results: dict[str, list[dict]] = {label: [] for label, _ in plan}
+    counts = {label: 0 for label, _ in plan}
+    per_label = {label: order.count(i) for i, (label, _) in enumerate(plan)}
+    for step, i in enumerate(order):
+        label, extra = plan[i]
+        out_dir = STATE / label
+        out_dir.mkdir(parents=True, exist_ok=True)
+        env = base_env(label)
+        env.update(extra)
         load1 = os.getloadavg()[0]
         if load1 > args.max_load:
             print(f"  warning: load average {load1:.1f} > {args.max_load} (background builds skew results)")
-        if r := run_once(args, env, out_dir, i):
-            runs.append(r)
-        if i + 1 < args.runs:
+        idx = counts[label]
+        counts[label] += 1
+        if r := run_once(args, env, out_dir, idx, label, f"{idx + 1}/{per_label[label]}"):
+            r["order"] = step
+            results[label].append(r)
+        if step + 1 < len(order):
             time.sleep(args.cooldown)
+    return results
+
+
+def save(args: argparse.Namespace, label: str, extra: dict[str, str], runs: list[dict], interleaved_with: str = "") -> dict | None:
     if not runs:
-        print("==> no valid runs")
-        return 1
-    result = {"label": args.label, "preset": args.preset, "env": extra, "profile": args.profile,
-              "time": int(time.time()), "runs": runs, "agg": aggregate(runs)}
-    (STATE / f"{args.label}.json").write_text(json.dumps(result, indent=2))
+        print(f"==> {label}: no valid runs")
+        return None
+    result = {"schema": SCHEMA, "label": label, "preset": args.preset, "env": extra, "profile": args.profile,
+              "frames": not args.no_frames, "settle_secs": args.settle_secs, "spin_secs": args.spin_secs,
+              "warmup_secs": args.warmup_secs, "interleaved_with": interleaved_with,
+              "time": int(time.time()), "meta": common_meta(runs), "runs": runs, "agg": aggregate(runs)}
+    (STATE / f"{label}.json").write_text(json.dumps(result, indent=2))
     show(result)
+    return result
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    extra = parse_env(args.env)
+    print(f"==> {args.label}: {args.runs} x {args.preset} env={extra or '{}'}")
+    results = run_series(args, [(args.label, extra)], [0] * args.runs)
+    return 0 if save(args, args.label, extra, results[args.label]) else 1
+
+
+def cmd_ab(args: argparse.Namespace) -> int:
+    if args.label_a == args.label_b:
+        raise SystemExit("error: the two labels must differ")
+    env_a, env_b = parse_env(args.env_a), parse_env(args.env_b)
+    pattern = [0, 1] if args.order == "abab" else [0, 1, 1, 0]
+    order = (pattern * args.runs)[: 2 * args.runs]
+    print(f"==> interleaved {args.order.upper()}: {args.label_a} env={env_a or '{}'} vs {args.label_b} env={env_b or '{}'}, "
+          f"{args.runs} runs each, order {''.join('AB'[i] for i in order)}")
+    results = run_series(args, [(args.label_a, env_a), (args.label_b, env_b)], order)
+    a = save(args, args.label_a, env_a, results[args.label_a], args.label_b)
+    b = save(args, args.label_b, env_b, results[args.label_b], args.label_a)
+    if not a or not b:
+        return 1
+    compare(a, b, args.alpha)
     return 0
+
+
+# ---------------------------------------------------------------------------
+# Reporting
+# ---------------------------------------------------------------------------
 
 
 def fmt(cell: dict | None) -> str:
@@ -138,12 +314,20 @@ def fmt(cell: dict | None) -> str:
 def show(result: dict) -> None:
     agg = result["agg"]
     print(f"\n{result['label']} ({result['preset']}, n={len(result['runs'])}, env={result['env']})")
-    print(f"{'phase':8s} {'avg FPS':>14s} {'1% low':>14s} {'0.1% low':>14s} {'CPU prep ms':>14s}")
+    print(f"{'phase':8s} {'avg FPS':>14s} {'1% low':>14s} {'0.1% low':>14s} {'d95 ms':>14s} {'>50ms':>14s} {'CPU prep ms':>14s}  lows")
     for ph in PHASES:
         a = agg.get(ph, {})
-        print(f"{ph:8s} {fmt(a.get('avg_fps')):>14s} {fmt(a.get('p1_low_fps')):>14s} {fmt(a.get('p01_low_fps')):>14s} {fmt(a.get('avg_prep_ms')):>14s}")
+        print(f"{ph:8s} {fmt(a.get('avg_fps')):>14s} {fmt(a.get('p1_low_fps')):>14s} {fmt(a.get('p01_low_fps')):>14s} "
+              f"{fmt(a.get('delta_p95_ms')):>14s} {fmt(a.get('spikes_50')):>14s} {fmt(a.get('avg_prep_ms')):>14s}  "
+              f"{','.join(a.get('lows_source') or ['proxy-legacy'])}")
+    g = agg.get("gpu") or {}
+    if g:
+        print("gpu: " + ", ".join(f"{k} {fmt(v).strip()}" for k, v in g.items()))
     if agg.get("card"):
         print("card times: " + ", ".join(f"{k} {v:.2f}" for k, v in agg["card"].items()))
+    meta = result.get("meta") or {}
+    if meta:
+        print("meta: " + ", ".join(f"{k}={meta.get(k)}" for k in META_KEYS))
     print(f"critical errors (max): {agg.get('critical_errors')}")
 
 
@@ -151,24 +335,54 @@ def load(label: str) -> dict:
     return json.loads((STATE / f"{label}.json").read_text())
 
 
+def compare(a: dict, b: dict, alpha: float) -> None:
+    la, lb = a["label"], b["label"]
+    print(f"\n{lb} vs {la} (Welch's t-test, two-sided, alpha {alpha}):")
+    warnings = []
+    if a.get("schema", 1) != b.get("schema", 1):
+        warnings.append("results come from different harness versions (lows were one-frame proxies before schema 2)")
+    for ph in PHASES:
+        sa = (a["agg"].get(ph) or {}).get("lows_source") or ["proxy-legacy"]
+        sb = (b["agg"].get(ph) or {}).get("lows_source") or ["proxy-legacy"]
+        if sa != sb:
+            warnings.append(f"{ph}: lows from {','.join(sa)} vs {','.join(sb)}; 1%/0.1% are not comparable")
+            break
+    ma, mb = a.get("meta") or {}, b.get("meta") or {}
+    for k in META_KEYS:
+        if k in ("git_commit", "git_dirty"):
+            continue
+        if ma.get(k) != mb.get(k) and (ma.get(k) or mb.get(k)):
+            warnings.append(f"{k} differs: {ma.get(k)} vs {mb.get(k)}")
+    if a.get("preset") != b.get("preset"):
+        warnings.append(f"preset differs: {a.get('preset')} vs {b.get('preset')}")
+    if not a.get("interleaved_with") == lb:
+        warnings.append("not interleaved (sequential blocks); run `ab` to cancel drift")
+    for w in warnings:
+        print(f"  warning: {w}")
+    rows = [(ph, m, (a["agg"].get(ph) or {}).get(m), (b["agg"].get(ph) or {}).get(m)) for ph in PHASES for m in COMPARE_METRICS]
+    rows += [("gpu", m, (a["agg"].get("gpu") or {}).get(m), (b["agg"].get("gpu") or {}).get(m)) for m in GPU_METRICS]
+    for ph, m, x, y in rows:
+        if not x or not y:
+            continue
+        d = y["mean"] - x["mean"]
+        pct = 100 * d / x["mean"] if x["mean"] else 0.0
+        w = welch(x, y)
+        if w is None:
+            verdict = "n<2"
+        else:
+            t, df, p = w
+            verdict = f"p={p:.3f} {'REAL' if p < alpha else 'noise'}"
+            if p < alpha and (m in HIGHER_BETTER or m.endswith(("_ms", "_mb", "_mb_min")) or m.startswith("spikes")):
+                better = d > 0 if m in HIGHER_BETTER else d < 0
+                verdict += " (better)" if better else " (worse)"
+        print(f"  {ph:8s} {m:18s} {d:+9.2f} ({pct:+6.1f}%)  [{verdict}]")
+
+
 def cmd_compare(args: argparse.Namespace) -> int:
     a, b = load(args.a), load(args.b)
     show(a)
     show(b)
-    print(f"\n{args.b} vs {args.a}:")
-    for ph in PHASES:
-        for m in ("avg_fps", "p1_low_fps", "p01_low_fps"):
-            x, y = a["agg"].get(ph, {}).get(m), b["agg"].get(ph, {}).get(m)
-            if not x or not y:
-                continue
-            d = y["mean"] - x["mean"]
-            se = math.sqrt(x["sd"] ** 2 / x["n"] + y["sd"] ** 2 / y["n"])
-            if min(x["n"], y["n"]) < 2:
-                verdict = "n<2"
-            else:
-                verdict = "REAL" if se > 0 and abs(d) > 2 * se else "noise"
-            pct = 100 * d / x["mean"] if x["mean"] else 0.0
-            print(f"  {ph:8s} {m:12s} {d:+6.2f} ({pct:+5.1f}%)  [{verdict}]")
+    compare(a, b, args.alpha)
     return 0
 
 
@@ -176,9 +390,26 @@ def cmd_list(_: argparse.Namespace) -> int:
     for p in sorted(STATE.glob("*.json"), key=lambda p: p.stat().st_mtime):
         r = json.loads(p.read_text())
         o = r["agg"].get("overall", {})
+        g = (r["agg"].get("gpu") or {}).get("vram_peak_mb")
         print(f"{r['label']:24s} {r['preset']:16s} n={len(r['runs'])} avg {fmt(o.get('avg_fps'))} "
-              f"1% {fmt(o.get('p1_low_fps'))} 0.1% {fmt(o.get('p01_low_fps'))} env={r['env']}")
+              f"1% {fmt(o.get('p1_low_fps'))} 0.1% {fmt(o.get('p01_low_fps'))} "
+              f"lows={','.join(o.get('lows_source') or ['proxy-legacy'])}"
+              + (f" VRAM {g['mean']:.0f} MB" if g else "") + f" env={r['env']}")
     return 0
+
+
+def add_run_options(r: argparse.ArgumentParser) -> None:
+    r.add_argument("--preset", default="portwatch-rt")
+    r.add_argument("--profile", action="store_true", help="LARP_CARD_TIMES (adds overhead; use for attribution only)")
+    r.add_argument("--no-overlay", action="store_true")
+    r.add_argument("--no-frames", action="store_true", help="skip MangoHud per-frame logging (lows become window proxies)")
+    r.add_argument("--min-frame-secs", type=float, default=30.0, help="least in-world seconds of frames for per-frame stats")
+    r.add_argument("--warmup-secs", type=float, default=0.0, help="extra in-world seconds before measuring")
+    r.add_argument("--settle-secs", type=int, default=25)
+    r.add_argument("--spin-secs", type=int, default=25)
+    r.add_argument("--timeout", type=int, default=900, help="maximum seconds to reach the world in each run")
+    r.add_argument("--cooldown", type=int, default=20, help="seconds between runs (GPU temperature)")
+    r.add_argument("--max-load", type=float, default=3.0)
 
 
 def main() -> int:
@@ -187,22 +418,27 @@ def main() -> int:
     r = sub.add_parser("run", help="run one configuration N times")
     r.add_argument("--label", required=True)
     r.add_argument("--runs", type=int, default=3)
-    r.add_argument("--preset", default="portwatch-rt")
     r.add_argument("--env", action="append", default=[], metavar="KEY=VALUE")
-    r.add_argument("--profile", action="store_true", help="LARP_CARD_TIMES (adds overhead; use for attribution only)")
-    r.add_argument("--no-overlay", action="store_true")
-    r.add_argument("--settle-secs", type=int, default=25)
-    r.add_argument("--spin-secs", type=int, default=25)
-    r.add_argument("--timeout", type=int, default=900, help="maximum seconds to reach the world in each run")
-    r.add_argument("--cooldown", type=int, default=20, help="seconds between runs (GPU temperature)")
-    r.add_argument("--max-load", type=float, default=3.0)
+    add_run_options(r)
     r.set_defaults(func=cmd_run)
+    x = sub.add_parser("ab", help="run two configurations interleaved (ABAB...) and compare them")
+    x.add_argument("--label-a", required=True)
+    x.add_argument("--label-b", required=True)
+    x.add_argument("--env-a", action="append", default=[], metavar="KEY=VALUE")
+    x.add_argument("--env-b", action="append", default=[], metavar="KEY=VALUE")
+    x.add_argument("--runs", type=int, default=3, help="runs per configuration")
+    x.add_argument("--order", choices=["abab", "abba"], default="abab")
+    x.add_argument("--alpha", type=float, default=0.05)
+    add_run_options(x)
+    x.set_defaults(func=cmd_ab)
     c = sub.add_parser("compare", help="compare two labels")
     c.add_argument("a")
     c.add_argument("b")
+    c.add_argument("--alpha", type=float, default=0.05)
     c.set_defaults(func=cmd_compare)
     sub.add_parser("list", help="list stored results").set_defaults(func=cmd_list)
     args = p.parse_args()
+    STATE.mkdir(parents=True, exist_ok=True)
     return args.func(args)
 
 
