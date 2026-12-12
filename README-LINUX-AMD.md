@@ -100,7 +100,8 @@ Leave these at their defaults on Linux: frame warp (NVIDIA only), `LARP_DLSS_KEE
 ## Prerequisites (Linux)
 
 - **GPU & Driver:** AMD RDNA 2 / RDNA 3 (16 GB VRAM recommended for 4K) with Mesa RADV (`vulkan-radeon`) and Resizable BAR enabled.
-- **Proton:** `GE-Proton 11+` (includes `winewayland.drv` and `VkLayer_GE_hdr_colorspace` for HDR10).
+- **Proton:** `GE-Proton 11+` (includes `winewayland.drv` and `VkLayer_GE_hdr_colorspace` for HDR10). A stock GE-Proton release works as is. `scripts/run-linux.sh` uses its bundled vkd3d-proton and DXVK. Without `PROTON_DIR`, the script selects the newest GE-Proton by version.
+- **Native `d3dcompiler_47.dll` in the prefix** (for hardware ray tracing): see [Troubleshooting](#troubleshooting).
 - **Build Tools:** `rustup` (`x86_64-pc-windows-msvc` target), `clang`, `lld`, `llvm`, Linux `dxc` (`tools/dxc/bin/dxc`), and an MSVC/Windows SDK sysroot (`MSVC_SDK`).
 - **Launcher:** Python 3 with `python-gobject`, `gtk4`, `libadwaita` (standard on GNOME / Arch / Fedora / Ubuntu).
 
@@ -114,12 +115,18 @@ Leave these at their defaults on Linux: frame warp (NVIDIA only), `LARP_DLSS_KEE
 ```
 
 ### 2. Configure Local Paths (`linux.env`, untracked in git)
-Create `linux.env` in the repository root (or edit via the GUI Launcher's **Paths & Build** tab):
+Copy [`linux.env.example`](linux.env.example) to `linux.env` in the repository root, then edit it (or use the GUI Launcher's **Paths & Build** tab):
 ```bash
-GAME_DIR="/path/to/GTA6"
-PROTON_DIR="/path/to/GE-Proton11"
-VODKA_RUNTIME_DIR="/path/to/vodka-runtime"   # contains fsr/, xess/, SDL3.dll
+cp linux.env.example linux.env
+# GAME_DIR="/path/to/GTA6"
+# VODKA_RUNTIME_DIR="/path/to/vodka-runtime"   # contains fsr/, xess/, SDL3.dll
+# PROTON_DIR and VKD3D_DLL_DIR are optional (default: newest GE-Proton and its own vkd3d-proton)
 ```
+Then check the setup. This command launches nothing and changes nothing:
+```bash
+./scripts/run-linux.sh --check
+```
+It reports the Proton name and version, whether the prefix is initialised, and whether the prefix's `d3d12.dll` and `d3d12core.dll` are vkd3d-proton or Wine's builtin. It also reports `dxgi.dll` (DXVK), native vs builtin `d3dcompiler_47`, ReBAR, the Mesa version, `ntsync` and the FSR runtime. At each launch, the script copies the selected vkd3d-proton (`d3d12`, `d3d12core`) and Proton's DXVK `dxgi` into the prefix's `system32` when they differ. It always sets `d3d12=n;d3d12core=n`.
 
 ### 3. Launch the Native GTK4 + Libadwaita Desktop Launcher
 ```bash
@@ -146,6 +153,12 @@ The launcher provides 4 tabs:
 # Play 1440p SDR
 ./scripts/run-linux.sh --1440p --sdr
 
+# Readiness report (Proton, prefix, vkd3d-proton, d3dcompiler_47, GPU); launches nothing
+./scripts/run-linux.sh --check
+
+# Print the environment and command line a launch would use; launches nothing
+./scripts/run-linux.sh --print-env
+
 # Verify latest log health (0 errors, HDR10, Mip Bias, untranslated shaders)
 ./scripts/verify-log.sh /tmp/vodka_amd_play.log
 
@@ -170,6 +183,17 @@ python3 scripts/ab-bench.py run --label base --runs 3 --preset portwatch-rt
 - **First launch takes several minutes:** Initial shader translation + pipeline compilation builds `~/.cache/vodka-linux-amd/{shaders,pipelines}`. Subsequent launches start in ~12 seconds.
 - **Black screen before the main menu:** Keep `LARP_SKIP_INTRO=off` (the default). Skipping the boot movies can leave the title waiting before the menu opens.
 - **No HDR10 option:** Ensure you are running inside a Wayland session (`WAYLAND_DISPLAY` set) with HDR enabled in GNOME/KDE Display Settings and `GE-Proton 11+` (`winewayland.drv` + `hdr-colorspace`).
+- **`host device: no D3D12 device ... error=0x80004002`, `DxgiAdapter::QueryInterface: Unknown interface query 17399d75-964e-4c03-99f8-9d4fd196dd62`, then `copies back: ... WaterTarget ...; stopping` (exit code 9 or 53):** Wine's builtin `d3d12.dll` (upstream vkd3d) was loaded instead of vkd3d-proton. It asks DXVK's `dxgi` for a Wine-only interface and gets `E_NOINTERFACE`. Without a host device, nothing renders and FSR, XeSS and ray tracing all turn off. Older `run-linux.sh` versions caused this when `VKD3D_DLL_DIR` was unset: they ran Proton's `wine` directly and skipped the `proton` script, so the `d3d12=n;d3d12core=n` overrides were never set. The script now always sets those overrides and copies the selected vkd3d-proton into the prefix. A stock GE-Proton release works without `VKD3D_DLL_DIR`. VODKA now stops at startup with **exit code 112** and names the cause. If you see this message:
+  - run `./scripts/run-linux.sh --check`. Both `prefix d3d12.dll` and `prefix d3d12core.dll` should be vkd3d-proton. `Wine builtin` means the launch will replace them.
+  - if you set `WINEDLLOVERRIDES` yourself, it must contain `d3d12=n;d3d12core=n`. The script warns when it does not.
+  - a `d3d12.dll` or `dxgi.dll` beside `vodka.exe` loads before the prefix's copy. `--check` lists it.
+  - `LARP_ALLOW_NO_HOST_DEVICE=1` keeps the old behaviour of running on without a device and drawing nothing. It exists only for tests and offline tools.
+- **`host ray tracing: a pass of ours does not compile` (ray tracing off), or `--check` warns that `d3dcompiler_47` is Wine's builtin:** VODKA compiles its own compute passes at run time with `D3DCompile`. Wine's builtin `d3dcompiler_47` (vkd3d-shader in GE-Proton11-17) rejects the position-pool copy pass with `E5005: Method 'Load4' is not defined on type 'RWByteAddressBuffer'`. That turns hardware ray tracing off. Put a native, Microsoft-redistributable `d3dcompiler_47.dll` (64-bit) into the prefix's `drive_c/windows/system32` (default prefix: `~/.local/share/vodka-linux-amd/proton_compat/pfx`). The script already loads it native-first (`d3dcompiler_47=n,b`). Legal sources:
+  - the Windows SDK, which installs it as a redistributable under `Redist/D3D/x64/d3dcompiler_47.dll`;
+  - `winetricks`, which downloads Microsoft's redistributable package: `WINEPREFIX=<prefix> WINE="$PROTON_DIR/files/bin/wine" WINESERVER="$PROTON_DIR/files/bin/wineserver" winetricks -q d3dcompiler_47`;
+  - the copy in `C:\Windows\System32` of a Windows 10/11 installation you are licensed for.
+
+  Never commit the DLL. This repository ships no Microsoft binaries.
 - **Never set `RADV_DEBUG=nosmemmitigation`:** VODKA uses `VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT` reserved buffers; disabling RADV's null-PRT SMEM mitigation will trigger `0x887A0005` GPU resets.
 
 ---
