@@ -22,6 +22,7 @@ For local diagnostics without a working MangoHud log, set `LARP_LOG_PRESENT_US=1
 `LARP_LOG=info`. The engine reports consecutive Present intervals in microseconds in each
 completed reporting window. These are CPU-side timings at Present return, exclude generated
 frames and do not replace the MangoHud CSV required for PortWatch evidence.
+See the [RX 6800 XT results and log analysis commands](docs/ultrawide-rdna2-073.md) for a 3440×1440 comparison.
 
 ## Linux and AMD support
 
