@@ -135,8 +135,15 @@ pub(super) struct Menu {
 /// The options of settings page `page`, by index into the state's: not one given
 /// at the launch alone.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
+    let amd = larp_gpu::reflex::host_is_amd();
     (0..s.opts.len())
-        .filter(|&i| s.opts[i].def.page == PAGES[page] && !s.opts[i].def.at_launch() && !s.opts[i].def.ini_only())
+        .filter(|&i| {
+            let def = s.opts[i].def;
+            def.page == PAGES[page]
+                && !def.at_launch()
+                && !def.ini_only()
+                && !(amd && matches!(def.key, "upscaler_sharpener" | "ray_reconstruction" | "frame_warp"))
+        })
         .collect()
 }
 
@@ -148,12 +155,23 @@ fn pick(index: usize) -> Pick {
     index.checked_sub(1)
 }
 
-/// Hide Native when the active profile, output or backend cannot use it.
+/// Hide Native when the active profile, output or backend cannot use it,
+/// and hide NVIDIA-only DLSS choices on AMD GPUs.
 /// Recheck on confirmation too, in case the backend changed while editing.
 fn hidden(def: &larp_game::settings::Setting, index: usize) -> bool {
-    matches!(def.target, Target::UpscalerScale)
+    if matches!(def.target, Target::UpscalerScale)
         && pick(index).is_some_and(|i| def.choices[i].value == 1.0)
         && !larp_gpu::dlss::native_available()
+    {
+        return true;
+    }
+    if larp_gpu::reflex::host_is_amd()
+        && matches!(def.target, Target::Upscaler | Target::FrameGenerator)
+        && pick(index).is_some_and(|i| def.choices[i].text.eq_ignore_ascii_case("dlss"))
+    {
+        return true;
+    }
+    false
 }
 
 /// The next choice from `from` by `step` (1 or `n - 1`) of `n`, past those

@@ -537,7 +537,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting {
         key: "reflex",
         page: Page::Picture,
-        label: "NVIDIA Reflex",
+        label: "Low Latency (Reflex/XeLL)",
         about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. Boost also holds the card at its highest clock. NVIDIA cards.",
         target: Target::Reflex,
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],

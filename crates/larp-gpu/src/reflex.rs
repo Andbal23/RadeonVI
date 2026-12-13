@@ -123,6 +123,22 @@ struct Api {
     marker: unsafe extern "C" fn(*mut c_void, *mut Marker) -> i32,
 }
 
+#[repr(C)]
+struct XellSleepParams {
+    minimum_interval_us: u32,
+    bits: u32,
+}
+
+struct XellApi {
+    ctx: usize,
+    set_sleep_mode: unsafe extern "C" fn(*mut c_void, *const XellSleepParams) -> i32,
+    sleep: unsafe extern "C" fn(*mut c_void, u32) -> i32,
+    marker: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
+}
+
+/// Intel XeLL (`libxell.dll`) low-latency backend for non-NVIDIA (AMD/Intel) GPUs.
+static XELL: OnceLock<Result<XellApi, String>> = OnceLock::new();
+
 /// What the driver's low latency mode is asked to be.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
@@ -143,6 +159,11 @@ static GIVEN: AtomicU8 = AtomicU8::new(NONE);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 const NONE: u8 = u8::MAX;
 
+/// Whether the host adapter is AMD (`VendorId == 0x1002`), re-exported for `larp-hle`.
+pub fn host_is_amd() -> bool {
+    larp_shader::emit::host_is_amd()
+}
+
 /// Asks for `mode`, from any thread at any time.
 pub fn set(mode: Mode) {
     WANTED.store(mode as u8, Relaxed);
@@ -160,6 +181,14 @@ pub fn status() -> String {
     }
     if GIVEN.load(Relaxed) != wanted {
         return "Given to the driver at the title's next frame.".to_owned();
+    }
+    if !larp_shader::emit::host_nvidia() {
+        return match XELL.get() {
+            Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
+            _ if wanted != Mode::Off as u8 && !ACTIVE.load(Relaxed) => "XeLL refused the mode.".to_owned(),
+            _ if wanted != Mode::Off as u8 && ACTIVE.load(Relaxed) => "Active (XeLL low latency).".to_owned(),
+            _ => String::new(),
+        };
     }
     match API.get() {
         Some(Err(why)) if wanted != Mode::Off as u8 => format!("Not there: {why}."),
@@ -182,6 +211,7 @@ fn reflex_with_xefg() -> bool {
 #[derive(Clone, Copy)]
 enum Backend {
     Nvapi(&'static Api),
+    Xell(&'static XellApi),
     Streamline,
 }
 
@@ -224,6 +254,9 @@ fn api() -> Option<Backend> {
     if crate::streamline::active() {
         return Some(Backend::Streamline);
     }
+    if !larp_shader::emit::host_nvidia() {
+        return XELL.get()?.as_ref().ok().map(Backend::Xell);
+    }
     API.get()?.as_ref().ok().map(Backend::Nvapi)
 }
 
@@ -257,6 +290,43 @@ fn give(wanted: u8) {
             tracing::warn!("Reflex: Streamline refused the mode; no sleep and no markers");
         }
         ACTIVE.store(given, Relaxed);
+        GIVEN.store(wanted, Relaxed);
+        return;
+    }
+    if !larp_shader::emit::host_nvidia() {
+        let xell = if on { Some(XELL.get_or_init(load_xell)) } else { XELL.get() };
+        let active = match xell {
+            None => false,
+            Some(Err(why)) => {
+                if on {
+                    tracing::info!("Low Latency (XeLL): not available: {why}");
+                }
+                false
+            }
+            Some(Ok(api)) => {
+                let boost = wanted == Mode::Boost as u8;
+                let params = XellSleepParams {
+                    minimum_interval_us: 0,
+                    bits: u32::from(on) | (u32::from(boost) << 1),
+                };
+                // SAFETY: live XeLL context and valid SleepParams pointer.
+                let status = unsafe { (api.set_sleep_mode)(api.ctx as *mut c_void, &params) };
+                if status != 0 {
+                    tracing::warn!(status, "Low Latency (XeLL): xellSetSleepMode refused the mode");
+                    false
+                } else if on {
+                    tracing::info!(
+                        boost,
+                        "Low Latency (XeLL): on; the update thread paces each game tick for lower input lag on AMD/non-NVIDIA"
+                    );
+                    true
+                } else {
+                    tracing::info!("Low Latency (XeLL): off");
+                    false
+                }
+            }
+        };
+        ACTIVE.store(active, Relaxed);
         GIVEN.store(wanted, Relaxed);
         return;
     }
@@ -371,6 +441,65 @@ fn load() -> Result<Api, String> {
     Ok(Api { device: host.device.as_raw() as usize, set_sleep_mode, sleep, marker })
 }
 
+fn load_xell() -> Result<XellApi, String> {
+    use std::path::PathBuf;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    let host = crate::host::host().ok_or("no host device")?;
+    let mut dirs = Vec::new();
+    if let Ok(p) = std::env::var("LARP_XESS_PATH") {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            dirs.push(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.join("xess"));
+        dirs.push(dir.to_path_buf());
+    }
+    let dll_path = dirs
+        .into_iter()
+        .map(|d| d.join("libxell.dll"))
+        .find(|p| p.is_file())
+        .ok_or_else(|| "libxell.dll not found in LARP_XESS_PATH or xess/".to_owned())?;
+    let wide: Vec<u16> = dll_path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated path to an existing DLL.
+    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if module.is_null() {
+        return Err(format!("LoadLibraryW failed for {}", dll_path.display()));
+    }
+    let sym = |name: &std::ffi::CStr| -> Result<*mut c_void, String> {
+        // SAFETY: loaded module and NUL-terminated ASCII symbol name.
+        unsafe { GetProcAddress(module, name.as_ptr().cast()) }
+            .map(|p| p as *mut c_void)
+            .ok_or_else(|| format!("libxell.dll missing {}", name.to_string_lossy()))
+    };
+    // SAFETY: Intel XeLL C ABI signatures (xell.h).
+    let (create, set_sleep_mode, sleep, marker) = unsafe {
+        (
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *mut *mut c_void) -> i32>(sym(
+                c"xellD3D12CreateContext",
+            )?),
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, *const XellSleepParams) -> i32>(sym(
+                c"xellSetSleepMode",
+            )?),
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, u32) -> i32>(sym(c"xellSleep")?),
+            std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void, u32, u32) -> i32>(sym(
+                c"xellAddMarkerData",
+            )?),
+        )
+    };
+    let mut ctx: *mut c_void = std::ptr::null_mut();
+    // SAFETY: live D3D12 device pointer.
+    let status = unsafe { create(host.device.as_raw(), &mut ctx) };
+    if status != 0 || ctx.is_null() {
+        return Err(format!("xellD3D12CreateContext failed (status {status})"));
+    }
+    Ok(XellApi { ctx: ctx as usize, set_sleep_mode, sleep, marker })
+}
+
 /// The counter the frames' numbers come from (the first is 1).
 static LAST: AtomicU64 = AtomicU64::new(0);
 
@@ -429,6 +558,10 @@ fn mark(api: Backend, frame: u64, kind: Kind) {
             // SAFETY: the host device and a structure of the version it names.
             unsafe { (api.marker)(api.device as *mut c_void, &mut marker) == 0 }
         }
+        Backend::Xell(api) => {
+            // SAFETY: live XeLL context; Kind enum values (0..=5) match XELL_* marker constants.
+            unsafe { (api.marker)(api.ctx as *mut c_void, frame as u32, kind as u32) == 0 }
+        }
     };
     if !given {
         REFUSED.fetch_add(1, Relaxed);
@@ -448,6 +581,8 @@ pub fn tick_begin() {
             Backend::Streamline => crate::streamline::reflex_sleep(frame),
             // SAFETY: the host device.
             Backend::Nvapi(api) => unsafe { (api.sleep)(api.device as *mut c_void) == 0 },
+            // SAFETY: live XeLL context.
+            Backend::Xell(api) => unsafe { (api.sleep)(api.ctx as *mut c_void, frame as u32) == 0 },
         };
         if !slept_ok {
             REFUSED.fetch_add(1, Relaxed);
