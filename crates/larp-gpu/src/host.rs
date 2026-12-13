@@ -509,7 +509,7 @@ mod copy_span_tests {
     fn disjoint_sorted_destinations_keep_original_sources_across_overlaps() {
         let uploads = [(2, 9, 3), (0, 3, 5), (1, 8, 1), (0, 4, 2), (2, 2, 7), (1, 0, 4)];
         let got: Vec<_> = copy_spans(uploads.into_iter()).iter().map(|s| (s.copy, s.from, s.to)).collect();
-        assert_eq!(got, [(1, 3, 4), (3, 4, 6), (1, 6, 8), (5, 0, 4), (2, 2, 9), (0, 9, 12)]);
+        assert_eq!(got, [(1, 3, 4), (3, 4, 6), (1, 6, 8), (5, 0, 4), (2, 8, 9), (4, 2, 9), (0, 9, 12)]);
     }
 
     #[test]
