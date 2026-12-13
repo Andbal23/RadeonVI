@@ -4339,9 +4339,21 @@ mod tests {
             eprintln!("no host GPU; skipped");
             return;
         }
-        for format in [DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_D32_FLOAT] {
+        for format in [DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_D32_FLOAT] {
             assert!(!buffer_view_ok(format, 0, 16, 0, false, 4096, false));
             assert!(!buffer_view_ok(format, 0, 16, 0, false, 4096, true));
+        }
+        // vkd3d-proton can expose sRGB texel buffers on RADV. Check SRV
+        // and UAV separately, including the 4-byte element limit.
+        let srgb = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        let support = format_support(srgb);
+        let buffer = support.contains(D3D12_FORMAT_SUPPORT1_BUFFER);
+        let typed = support.contains(D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW);
+        eprintln!("sRGB buffer={buffer}, typed UAV={typed}");
+        assert_eq!(buffer_view_ok(srgb, 0, 16, 0, false, 64, false), buffer);
+        assert_eq!(buffer_view_ok(srgb, 0, 16, 0, false, 64, true), buffer && typed);
+        for uav in [false, true] {
+            assert!(!buffer_view_ok(srgb, 0, 16, 0, false, 63, uav));
         }
         for format in [DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_UINT] {
             for uav in [false, true] {
