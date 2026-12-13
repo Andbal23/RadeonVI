@@ -680,6 +680,24 @@ sync_dll "$vkd3d_d3d12core" "$sys32/d3d12core.dll" "vkd3d-proton ($vkd3d_from)"
 if [[ -n "$dxvk_dxgi" ]]; then
     sync_dll "$dxvk_dxgi" "$sys32/dxgi.dll" "DXVK (${proton_label:-Proton})"
 fi
+# GE-Proton's wined3d.dll / builtin d3dcompiler_47.dll import libvkd3d-*.dll,
+# which raw `wineboot -u` does not copy into a fresh prefix (causing Wine exit 53 /
+# STATUS_DLL_NOT_FOUND). Sync them from Proton's vkd3d or default_pfx folder.
+for vkd_dll in libvkd3d-1.dll libvkd3d-shader-1.dll libvkd3d-utils-1.dll; do
+    for vkd_src in \
+        "$PROTON_DIR/files/lib/vkd3d/x86_64-windows/$vkd_dll" \
+        "$PROTON_DIR/files/share/default_pfx/drive_c/windows/system32/$vkd_dll"; do
+        if [[ -f "$vkd_src" ]]; then
+            sync_dll "$vkd_src" "$sys32/$vkd_dll" "vkd3d (${proton_label:-Proton})"
+            break
+        fi
+    done
+done
+# If a native d3dcompiler_47.dll is placed in VODKA_RUNTIME_DIR, install it into
+# the prefix so host ray tracing stays enabled on fresh prefixes.
+if [[ -f "$runtime_dir/d3dcompiler_47.dll" ]] && ! dll_is_wine_builtin "$runtime_dir/d3dcompiler_47.dll"; then
+    sync_dll "$runtime_dir/d3dcompiler_47.dll" "$sys32/d3dcompiler_47.dll" "native runtime ($runtime_dir)"
+fi
 
 echo "==> Launching VODKA Linux+AMD ($LARP_RESOLUTION)"
 echo "    Exe:         $vodka_exe"
