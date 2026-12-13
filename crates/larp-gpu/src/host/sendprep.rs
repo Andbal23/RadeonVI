@@ -244,9 +244,12 @@ struct Prefix {
 
 impl Prefix {
     fn take(&mut self, summaries: &[Summary]) {
-        let writes = || summaries.iter().flat_map(|s| s.writes.iter().copied());
-        super::join_ranges(&mut self.written, writes().map(|(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, writes());
+        self.take_with(summaries, std::iter::empty());
+    }
+
+    fn take_with(&mut self, summaries: &[Summary], actual: impl Iterator<Item = (usize, usize, usize)>) {
+        let writes = summaries.iter().flat_map(|s| s.writes.iter().copied());
+        super::extend_writes(&mut self.written, &mut self.by_copy, writes.chain(actual));
         super::join_ranges(
             &mut self.read,
             summaries.iter().flat_map(|s| s.reads.iter().map(|&(_, a, b, _)| (a, b))),
@@ -587,7 +590,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
     if mode() == OFF {
         return;
     }
-    let super::Sent { queue, fence, back, backs, closed, .. } = sent;
+    let super::Sent { queue, fence, .. } = sent;
     CALL.with(|c| {
         let mut c = c.borrow_mut();
         let Some(call) = c.as_mut() else { return };
@@ -640,18 +643,7 @@ pub(super) fn sent(sent: &super::Sent, runs: usize) {
         // Check against this group's actual write ranges, including
         // the card copies that preparation added.
         let mut p = Prefix::default();
-        p.take(&call.summaries[call.bounds[g]..end]);
-        let more: Vec<(usize, usize, usize)> = back
-            .iter()
-            .flat_map(|(s, r)| {
-                let o = std::sync::Arc::as_ptr(s) as usize;
-                r.iter().map(move |&(a, b)| (o, a, b))
-            })
-            .chain(backs.iter().map(|&(a, b)| (0, a, b)))
-            .chain(super::closed_in_line(closed))
-            .collect();
-        super::join_ranges(&mut p.written, more.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut p.by_copy, more);
+        p.take_with(&call.summaries[call.bounds[g]..end], sent.write_ranges());
         if let Some(why) = rest_reason(&p, rest) {
             add(DEP_UNSENT, 1);
             said("sent_with_unsent_dependency", format_args!("group {g} of {}: {}", call.bounds.len() - 1, reason_name(why)));
@@ -752,6 +744,19 @@ mod tests {
         // The duplicate guard returns before the title lists are inspected.
         let list: This = std::ptr::dangling();
         assert_eq!(plan(&[list, list]).bounds, [0, 2]);
+    }
+
+    #[test]
+    fn actual_and_planned_writes_share_indexes_without_losing_owners() {
+        let mut p = Prefix::default();
+        p.take_with(&[Summary { writes: vec![(2, 20, 40)], ..Summary::default() }],
+            [(1, 10, 30), (2, 40, 50), (0, 60, 70), (0, 90, 90)].into_iter());
+        p.take(&[]);
+        assert_eq!(p.written, [(10, 50), (60, 70)]);
+        assert_eq!(p.by_copy, [(0, 60, 70), (1, 10, 30), (2, 20, 50)]);
+        assert!(meets_other(&p, 2, 20, 21));
+        assert!(!meets_other(&p, 2, 30, 50));
+        assert!(meets_other(&p, 2, 60, 61));
     }
 
     #[test]

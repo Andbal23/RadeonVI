@@ -1125,14 +1125,14 @@ impl Feed {
     }
 
     /// `LARP_HEAP_DIRECT`: title bytes `[from, to)` of the heap to be written
-    /// in place into the card buffer, where [`direct::may`] allows it. The
+    /// in place into the card buffer, where [`direct::next_run`] allows it. The
     /// decision and the stripes' marks are made in this section of the
     /// feed's lock, so in order with the copies queued around it (never the
     /// shard path: announcements travel the feed's lock while in use); the bytes
     /// themselves are written by the caller once the lock is let go
     /// (`later`, counted in [`direct::writing`] so a cut waits for them).
-    /// With the check they are written here, through the model. False: not
-    /// taken (always, with the switch off); the caller queues the range.
+    /// With the check they are written here, through the model. Returns the end of the run and whether it was
+    /// taken directly. The caller queues all other runs.
     fn put_direct(
         &mut self,
         start: usize,
@@ -1140,15 +1140,17 @@ impl Feed {
         to: usize,
         made: &mut Option<Made>,
         later: &mut DirectWrites,
-    ) -> Result<bool, Want> {
+    ) -> Result<(usize, bool), Want> {
         if self.direct == 0 {
-            return Ok(false);
+            return Ok((to, false));
         }
         // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
+        // pending, so `next_run` below holds the stripe if they overlap).
         self.flush_pending(made)?;
-        if !direct::may(from - start, to - start) {
-            return Ok(false);
+        let (end, allowed) = direct::next_run(from - start, to - start);
+        let to = start + end;
+        if !allowed {
+            return Ok((to, false));
         }
         let dst = (self.direct + (from - start)) as *mut u8;
         direct::wrote(from - start, to - start);
@@ -1161,10 +1163,10 @@ impl Feed {
             // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
             // heap's range lies in it), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
-            return Ok(true);
+            return Ok((to, true));
         }
         later.push((from, dst, to - from));
-        Ok(true)
+        Ok((to, true))
     }
 }
 
@@ -2193,32 +2195,35 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
-                    Ok(direct) => direct,
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
-                };
-                if !direct {
-                    match feed.queue(start, a, b, &mut made) {
-                        Ok(()) => {}
+            'pieces: for (mut a, limit) in pieces {
+                while a < limit {
+                    let (b, direct) = match feed.put_direct(start, a, limit, &mut made, &mut in_place) {
+                        Ok(direct) => direct,
                         Err(want) => {
                             wanted = Some((want, a));
-                            break;
+                            break 'pieces;
+                        }
+                    };
+                    if !direct {
+                        match feed.queue(start, a, b, &mut made) {
+                            Ok(()) => {}
+                            Err(want) => {
+                                wanted = Some((want, a));
+                                break 'pieces;
+                            }
                         }
                     }
-                }
-                {
-                    kept += b - a;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (b - a) as u64);
-                    // With the check: the differing runs this covers are stated.
-                    #[cfg(feature = "diagnostics")]
-                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                        follow.stated(a, b, event, model, start);
+                    {
+                        kept += b - a;
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                        // With the check: the differing runs this covers are stated.
+                        #[cfg(feature = "diagnostics")]
+                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                            follow.stated(a, b, event, model, start);
+                        }
                     }
+                    a = b;
                 }
             }
             // The card's own bytes passed over in this section.

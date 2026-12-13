@@ -6401,6 +6401,39 @@ fn join_copy_ranges(
     ranges.truncate(kept);
 }
 
+impl Sent {
+    fn write_ranges(&self) -> impl Iterator<Item = (usize, usize, usize)> + '_ {
+        self.back
+            .iter()
+            .flat_map(|(shadow, ranges)| {
+                let owner = std::sync::Arc::as_ptr(shadow) as usize;
+                ranges.iter().map(move |&(a, b)| (owner, a, b))
+            })
+            .chain(self.backs.iter().map(|&(a, b)| (0, a, b)))
+            .chain(closed_in_line(&self.closed))
+    }
+}
+
+/// Extend both already joined indexes in one pass. Empty submissions leave
+/// both untouched, even when many older flights are still in the air.
+fn extend_writes(
+    written: &mut Vec<(usize, usize)>,
+    by_copy: &mut Vec<(usize, usize, usize)>,
+    more: impl Iterator<Item = (usize, usize, usize)>,
+) {
+    let before = written.len();
+    for (owner, a, b) in more {
+        if a < b {
+            written.push((a, b));
+            by_copy.push((owner, a, b));
+        }
+    }
+    if before != written.len() {
+        join_ranges(written, []);
+        join_copy_ranges(by_copy, []);
+    }
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -10863,25 +10896,7 @@ impl Host {
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
+            extend_writes(written, by_copy, sent.write_ranges());
             in_air_changed(written, by_copy);
             *flying += order.len();
             items.push(Late::Run(Flight {
@@ -10947,25 +10962,7 @@ impl Host {
         {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
-            join_ranges(
-                written,
-                sent.back
-                    .iter()
-                    .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.backs.iter().copied())
-                    .chain(closed_in_line(&sent.closed).map(|(_, a, b)| (a, b))),
-            );
-            join_copy_ranges(
-                by_copy,
-                sent.back
-                    .iter()
-                    .flat_map(|(shadow, ranges)| {
-                        let owner = std::sync::Arc::as_ptr(shadow) as usize;
-                        ranges.iter().map(move |&(a, b)| (owner, a, b))
-                    })
-                    .chain(sent.backs.iter().map(|&(a, b)| (0, a, b)))
-                    .chain(closed_in_line(&sent.closed)),
-            );
+            extend_writes(written, by_copy, sent.write_ranges());
             in_air_changed(written, by_copy);
             *flying += 1;
             items.push(Late::Run(Flight {
