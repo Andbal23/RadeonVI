@@ -2,6 +2,8 @@
 
 ## RadeonVI 0.7.4
 
+- Switch launcher-selected FSR modes from F10 → Picture → Upscaler mode at the next render reset. Manual scale overrides stay locked.
+
 - Iterate closed command lists directly during queue planning, avoiding a temporary allocation for each list. Sample only the first and last list completion in live split submissions. Report mode still records every completion.
 - Accept `LARP_MOTION_BLUR=on|off` when applying launcher profiles. Leave the existing settings file in control when unset.
 

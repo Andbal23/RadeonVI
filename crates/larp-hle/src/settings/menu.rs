@@ -1029,6 +1029,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launcher_scale_can_switch_from_quality_to_balanced_and_back_in_picture() {
+        const CHILD: &str = "LARP_TEST_LIVE_SCALE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .env("LARP_UPSCALER", "fsr")
+                .env("LARP_UPSCALER_SCALE", "0.6667")
+                .env("RADEONVI_UPSCALER_SCALE", "0.6667")
+                .output().unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed;"), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("live-scale-{}.ini", std::process::id()));
+        std::fs::write(&path, "[picture]\nupscaler_mode = performance\n").unwrap();
+        crate::settings::load(path.clone());
+        let request = Box::leak(Box::new(0u8));
+        larp_gpu::dlss::reset_hooked(std::ptr::from_mut(request) as usize);
+        larp_gpu::dlss::render_thread_hooked();
+        let mut guard = state();
+        let s = guard.as_mut().unwrap();
+        let rows = on_page(s, 0);
+        let row = rows.iter().position(|&i| s.opts[i].def.target == Target::UpscalerScale).unwrap();
+        s.menu.page = 0;
+        s.menu.cursor[0] = row;
+        let o = rows[row];
+        assert!(s.opts[o].env.is_none());
+        assert_eq!(s.opts[o].text(s.opts[o].running), "quality");
+        assert_eq!(s.opts[o].when(s.live), When::Reset);
+        for (dir, expected) in [(RIGHT, "balanced"), (RIGHT, "performance"), (LEFT, "balanced"), (LEFT, "quality")] {
+            act_on(s, CONFIRM);
+            act_on(s, dir);
+            act_on(s, CONFIRM);
+            assert_eq!(s.opts[o].text(s.opts[o].running), expected);
+            assert!(std::fs::read_to_string(&path).unwrap().contains(&format!("upscaler_mode = {expected}")));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn reflection_quality_waits_for_restart_in_both_directions() {
         use crate::settings::{BLOCK_SIZE, applying, load};
         use std::sync::atomic::Ordering;

@@ -482,7 +482,18 @@ pub fn load(path: PathBuf) {
             ),
         }
     }
+    // A launcher preset selects the startup scale. Only unlock matching
+    // named choices. Hand-written, arbitrary and benchmark overrides stay fixed.
+    let startup_scale = std::env::var("RADEONVI_UPSCALER_SCALE").ok();
     for o in &mut opts {
+        if o.def.target == Target::UpscalerScale
+            && let Some((text, scale)) = &o.env
+            && startup_scale.as_ref() == Some(text)
+            && let Some(index) = o.def.choices.iter().position(|c| (c.value - scale).abs() < 0.0001)
+        {
+            o.wanted = Some(index);
+            o.env = None;
+        }
         o.running = o.wanted;
         ours(o.def.target, o.written());
     }
