@@ -66,8 +66,7 @@ pub(crate) struct HostHeap {
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
     /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
+    /// whole ring under the lock every taker needs.
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -234,6 +233,12 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
+// vkd3d can accept a larger heap even though replacement shaders still
+// require the portable layout (PR #204).
+fn probe_large_heap(wine: bool, amd: bool, uncapped: Option<&str>) -> bool {
+    !wine && (!amd || uncapped.is_some_and(|v| v.trim() == "1"))
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -264,7 +269,15 @@ pub(crate) fn probe_view_limit() {
             };
             made.is_ok()
         };
-        let views = if fits(UNCAPPED_VIEWS) {
+        // The replacement lighting shaders use the portable heap's fixed slots.
+        // On Radeon, translating for the larger heap also crashes amdxc64
+        // on RT resolves (vodka-rdna 1e96b93). Other drivers keep the probe.
+        let probe = probe_large_heap(
+            crate::host::on_wine(),
+            larp_shader::emit::host_is_amd(),
+            std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
+        );
+        let views = if probe && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -4411,5 +4424,28 @@ mod tests {
         assert_eq!(null_fill_block_size(128), 128);
         assert_eq!(null_fill_block_size(2048), 2048);
         assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+
+    #[test]
+    fn portable_layout_on_wine_and_radeon() {
+        assert!(super::probe_large_heap(false, false, None));
+        assert!(!super::probe_large_heap(false, true, None));
+        assert!(super::probe_large_heap(false, true, Some("1")));
+        assert!(!super::probe_large_heap(true, false, None));
+        assert!(!super::probe_large_heap(true, true, Some("1")));
+    }
+
+    #[test]
+    fn dynamic_slots_find_a_run_across_next() {
+        let mut s = DynamicSlots::new(128, 0);
+        assert_eq!(s.take(128), Some(0));
+        // [60, 70) free, given back in two parts, the search starting at 64.
+        assert_eq!(s.clear_range_count(60, 64), 4);
+        assert_eq!(s.clear_range_count(64, 70), 6);
+        s.next = 64;
+        assert_eq!(s.take(11), None);
+        assert_eq!(s.take(10), Some(60));
+        assert_eq!(s.next, 70);
+        assert_eq!(s.take(1), None);
     }
 }
