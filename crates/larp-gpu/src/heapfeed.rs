@@ -1022,14 +1022,16 @@ impl Feed {
                 false
             }
         });
+        // A contiguous piece can enter another 4 KiB stripe even when
+        // the staging buffer and the queued copy are both reused.
+        if self.direct != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         if merged {
             return;
         }
         let was_empty = self.queued.is_empty();
         self.queued.push(Queued { seq, buffer, offset, arena, data: data as usize, at, len, pieces: 1, room });
-        if self.direct != 0 {
-            direct::queued(at as usize, (at + len) as usize);
-        }
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1090,7 +1092,13 @@ impl Feed {
         let len = byte_len as u64;
         let extend = self.queued.last_mut().and_then(|last| {
             let offset = staged_offset(last.at, last.len, last.room, at, len)?;
-            last.len = last.len.max(offset + len);
+            if offset + len > last.len {
+                // The arena's padding is now part of the pending copy.
+                if self.direct != 0 {
+                    direct::queued((last.at + last.len) as usize, (at + len) as usize);
+                }
+                last.len = offset + len;
+            }
             Some((last.data + offset as usize) as *mut u8)
         });
         let data = if let Some(data) = extend {
@@ -1131,7 +1139,7 @@ impl Feed {
         from: usize,
         to: usize,
         made: &mut Option<Made>,
-        later: &mut Vec<(usize, *mut u8, usize)>,
+        later: &mut DirectWrites,
     ) -> Result<bool, Want> {
         if self.direct == 0 {
             return Ok(false);
@@ -2029,6 +2037,10 @@ pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
 
 const OUTSIDE_INLINE: usize = 4;
 
+/// One write per range left by `outside`. Keep common announcements
+/// allocation-free under the feed lock and spill only for extra splits.
+type DirectWrites = smallvec::SmallVec<[(usize, *mut u8, usize); OUTSIDE_INLINE]>;
+
 /// Stack-first storage for the disjoint pieces returned by [`outside`].
 /// `cards_own` holds only frame heaps 4 and 5 (typically 2–4 ranges), so
 /// announcements never heap-allocate under `FEED`.
@@ -2164,7 +2176,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
-    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
+    let mut in_place = DirectWrites::new();
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -2229,7 +2241,10 @@ pub fn written(address: usize, len: usize, event: Event) {
             Some((direct::write_order(), direct::writing(in_place.len())))
         };
         drop(feed);
-        count(HELD_US, held.elapsed().as_micros() as u64);
+        let micros = held.elapsed().as_micros() as u64;
+        if micros != 0 {
+            count(HELD_US, micros);
+        }
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
         if let Some((order, direct_epoch)) = direct {
@@ -4107,6 +4122,18 @@ mod tests {
             out.push((at, to));
         }
         out
+    }
+
+    #[test]
+    fn direct_writes_keep_split_order_without_allocating_for_common_ranges() {
+        let mut writes = DirectWrites::new();
+        for i in 0..OUTSIDE_INLINE + 2 {
+            writes.push((i, std::ptr::null_mut(), i + 1));
+            assert_eq!(writes.spilled(), i >= OUTSIDE_INLINE);
+        }
+        for (i, &(from, _, len)) in writes.iter().enumerate() {
+            assert_eq!((from, len), (i, i + 1));
+        }
     }
 
     #[test]

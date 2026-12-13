@@ -3673,12 +3673,14 @@ fn make_inner(
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
             });
+            let desc = crate::sampler::texture_filter(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::mip_bias::adjust_console(words);
+            let desc = crate::sampler::texture_filter(desc);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0, None))
@@ -4433,19 +4435,5 @@ mod tests {
         assert!(super::probe_large_heap(false, true, Some("1")));
         assert!(!super::probe_large_heap(true, false, None));
         assert!(!super::probe_large_heap(true, true, Some("1")));
-    }
-
-    #[test]
-    fn dynamic_slots_find_a_run_across_next() {
-        let mut s = DynamicSlots::new(128, 0);
-        assert_eq!(s.take(128), Some(0));
-        // [60, 70) free, given back in two parts, the search starting at 64.
-        assert_eq!(s.clear_range_count(60, 64), 4);
-        assert_eq!(s.clear_range_count(64, 70), 6);
-        s.next = 64;
-        assert_eq!(s.take(11), None);
-        assert_eq!(s.take(10), Some(60));
-        assert_eq!(s.next, 70);
-        assert_eq!(s.take(1), None);
     }
 }

@@ -42,11 +42,14 @@ class LauncherTests(unittest.TestCase):
         w._save_display(None)
         self.assertIn("export LARP_RESOLUTION=5120x1440", self.env.read_text())
         w._apply_fsr(None, "quality")
+        self.assertEqual(w._get_combo_value(w.aniso_row, w.aniso_opts), "off")
+        w._set_combo_value(w.aniso_row, w.aniso_opts, "16")
         w.direct_switch.set_active(True)
         self.assertFalse(w._settings_ini_path().exists())
         w._on_save_graphics(None)
         self.assertEqual(ui.parse_settings_ini(w._settings_ini_path())["upscaler_sharpening"], "0.2")
         self.assertEqual(ui.effective_env()["LARP_MIP_BIAS"], "auto-soft")
+        self.assertEqual(ui.effective_env()["LARP_ANISO_MIN"], "16")
         self.assertEqual(ui.effective_env()["LARP_OBJECT_DIRECT"], "1")
 
     def test_auto_overrides_saved_size_for_play_and_bench(self):

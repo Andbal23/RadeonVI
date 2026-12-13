@@ -3490,6 +3490,19 @@ mod watch_tests {
             Some(ep)
         );
 
+        // A freshly faulted block deliberately stays writable for the Wine
+        // hot-block interval. Wait for this view's actual deadlines before
+        // asserting that the next refresh protects it again.
+        let wait_for_cooldown = || {
+            let until = {
+                let g = guards_read();
+                (start / BLOCK..end / BLOCK).filter_map(|b| g.hot.get(&b).copied()).max()
+            };
+            if let Some(until) = until {
+                std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+            }
+        };
+
         // Hammer concurrent VEH faults across 8 threads hitting the EXACT SAME 64 KiB block (block 0)
         // plus block 2 across multiple rounds. Every fault must succeed cleanly under BLOCK_LOCKS!
         for round in 0..8usize {
@@ -3515,6 +3528,7 @@ mod watch_tests {
             }
 
             assert!(clean_guarded_or_journal(start, end, ask1, Some(ep)).is_none());
+            wait_for_cooldown();
             let (ask_round, w_round) = writes_guarded_marked(start, end, None).expect("view");
             let pages: Vec<usize> = w_round.into_iter().filter(|&(_, a)| a == ask_round).map(|(p, _)| p).collect();
             assert_eq!(pages, vec![start / PAGE, start / PAGE + 2]);
@@ -3527,6 +3541,7 @@ mod watch_tests {
             // Trigger block 1 back to PAGE_READWRITE, then ensure clean & re-protected first:
             std::ptr::write_volatile(fault_addr as *mut u8, 1);
         }
+        wait_for_cooldown();
         let _ = writes_guarded_marked(start, end, None).expect("view");
         let barrier = Arc::new(Barrier::new(6));
         let mut handles = Vec::with_capacity(6);

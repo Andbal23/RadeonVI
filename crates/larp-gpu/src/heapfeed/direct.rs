@@ -143,7 +143,11 @@ impl Marks {
     fn wrote(&self, from: usize, to: usize, cut: u64) {
         for s in stripes_of(from, to) {
             if let Some(d) = self.direct.get(s) {
-                d.fetch_max(cut + 1, Relaxed);
+                // Feed::put_direct is the only writer. The feed lock
+                // serializes it with cut_locked, and CUT never decreases.
+                // Repeated writes in a cut need no locked read-modify-write.
+                debug_assert!(d.load(Relaxed) <= cut + 1);
+                d.store(cut + 1, Relaxed);
             }
         }
     }
@@ -425,6 +429,20 @@ mod tests {
         assert_eq!(m.check(SPAN, SPAN + 16, 12, 12), Verdict::InPlace);
         // A range over two stripes is held by either.
         assert_eq!(m.check(SPAN - 4, SPAN + 4, 11, 12), Verdict::CopyPending);
+    }
+
+    #[test]
+    fn queued_tail_holds_the_next_stripe_through_the_merged_copy() {
+        let marks = Marks::new(3 * SPAN);
+        marks.sent([(0, 3 * SPAN as u64)].into_iter(), 1);
+        marks.queued(SPAN - 16, SPAN);
+        assert_eq!(marks.check(SPAN, SPAN + 1, 1, 1), Verdict::InPlace);
+        marks.queued(SPAN, SPAN + 8);
+        assert_eq!(marks.check(SPAN + 4, SPAN + 8, 1, 1), Verdict::CopyPending);
+        marks.sent([((SPAN - 16) as u64, 24)].into_iter(), 2);
+        assert_eq!(marks.check(SPAN, SPAN + 8, 1, 2), Verdict::CopyPending);
+        assert_eq!(marks.check(SPAN, SPAN + 8, 2, 2), Verdict::InPlace);
+        assert_eq!(marks.check(2 * SPAN, 3 * SPAN, 1, 2), Verdict::InPlace);
     }
 
     #[test]

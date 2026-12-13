@@ -51,7 +51,7 @@ class ResolutionTests(unittest.TestCase):
             scripts = root / "scripts"
             shutil.copytree(ROOT / "scripts/lib", scripts / "lib")
             run = shutil.copy(ROOT / "scripts/run-linux.sh", scripts)
-            (root / "linux.env").write_text("LARP_RESOLUTION=3440X1440\nLARP_OBJECT_DIRECT=1\nLARP_PERF_OVERLAY=simple\n")
+            (root / "linux.env").write_text("LARP_RESOLUTION=3440X1440\nLARP_OBJECT_DIRECT=1\nLARP_PERF_OVERLAY=simple\nLARP_ANISO_MIN=8\n")
             env = dict(PATH=os.environ["PATH"], HOME=tmp, LARP_HW_TIER="t2", HW_MESA_VERSION="26.3.2")
             def launch(*args):
                 return subprocess.run([run, "--print-env", *args], env=env, text=True, capture_output=True)
@@ -59,6 +59,10 @@ class ResolutionTests(unittest.TestCase):
             self.assertIn("LARP_RESOLUTION=3440x1440\n", saved.stdout, saved.stderr)
             self.assertIn("LARP_OBJECT_DIRECT=1\n", saved.stdout)
             self.assertIn("LARP_PERF_OVERLAY=simple\n", saved.stdout)
+            self.assertIn("LARP_ANISO_MIN=8\n", saved.stdout)
+            self.assertIn("LARP_ANISO_MIN=16\n", launch("--aniso", "16").stdout)
+            self.assertNotIn("LARP_ANISO_MIN=", launch("--aniso", "off").stdout)
+            self.assertEqual(launch("--aniso", "32").returncode, 2)
             for args, size in [(("--4k",), "3840x2160"), (("--1440p",), "2560x1440"),
                                (("--resolution", "auto"), "2560x1440"),
                                (("--resolution", "5120X1440", "--", "--4k"), "5120x1440")]:

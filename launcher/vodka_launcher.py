@@ -618,6 +618,8 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self.overlay_switch = Adw.SwitchRow(title="Show Live FPS / 1% / 0.1% Overlay", subtitle="Displays VODKA performance panel at startup (F9 toggles in-game)")
         self.mip_opts = ["off", "auto-soft", "auto"]
         self.mip_row = self._make_combo_row("Mip LOD Bias", "Negative LOD bias compensation for upscalers", self.mip_opts)
+        self.aniso_opts = ["off", "2", "4", "8", "16"]
+        self.aniso_row = self._make_combo_row("Anisotropic filtering", "Minimum for eligible textures at steep angles. Off keeps the original filtering.", self.aniso_opts)
         self.direct_switch = Adw.SwitchRow(title="Direct buffer writes (experimental)", sensitive=False,
                                            subtitle="Requires Resizable BAR. Busy buffers still use queued copies.")
         self.async_switch = Adw.SwitchRow(title="Async Compute", subtitle="Offload compute passes onto dedicated compute queue")
@@ -630,6 +632,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             self.paper_white_row,
             self.overlay_switch,
             self.mip_row,
+            self.aniso_row,
             self.async_switch,
             self.direct_switch,
             self.rt_row,
@@ -775,7 +778,8 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self._picture_summary(ini)
         self.paper_white_row.set_value(float(env.get("LARP_HDR_PAPER_WHITE", "150")))
         self.overlay_switch.set_active(env.get("LARP_PERF_OVERLAY", "0") not in ("0", "off"))
-        self._set_combo_value(self.mip_row, self.mip_opts, env.get("LARP_MIP_BIAS", "off"))
+        self._set_combo_value(self.mip_row, self.mip_opts, env.get("LARP_MIP_BIAS", "auto-soft"))
+        self._set_combo_value(self.aniso_row, self.aniso_opts, env.get("LARP_ANISO_MIN", "off"))
         self.direct_switch.set_active(env.get("LARP_OBJECT_DIRECT") == "1")
         self.async_switch.set_active(env.get("LARP_ASYNC_COMPUTE", "1") != "0")
         self._set_combo_value(self.rt_row, self.rt_opts, env.get("LARP_RT_FAST_TRACE", "all"))
@@ -994,6 +998,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
                 "LARP_HDR_PAPER_WHITE": str(int(self.paper_white_row.get_value())),
                 "LARP_PERF_OVERLAY": "1" if self.overlay_switch.get_active() else "0",
                 "LARP_MIP_BIAS": self._get_combo_value(self.mip_row, self.mip_opts),
+                "LARP_ANISO_MIN": self._get_combo_value(self.aniso_row, self.aniso_opts),
                 "LARP_OBJECT_DIRECT": "1" if self.direct_switch.get_active() else "0",
                 "LARP_ASYNC_COMPUTE": "1" if self.async_switch.get_active() else "0",
                 "LARP_RT_FAST_TRACE": self._get_combo_value(self.rt_row, self.rt_opts),

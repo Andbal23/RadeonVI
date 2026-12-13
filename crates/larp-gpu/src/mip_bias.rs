@@ -4,7 +4,7 @@
 //!
 //! - `auto`: NVIDIA's advice for DLSS (Programming Guide 3.5, `DlssMipLevelBias
 //!   = NativeBias + log2(render width / display width) - 1.0`): the title's
-//!   bias plus `log2(ratio) - 1`, only while an upscaler (DLSS/FSR) is active
+//!   bias plus `log2(ratio) - 1`, only while an upscaler (DLSS/FSR/XeSS) is active
 //!   (else nothing). At 720 to 1080, 1440, 2160: -1.585, -2.0, -2.585.
 //! - `auto-soft`: `log2(ratio)` only (the guide's bound when `auto` flickers;
 //!   Intel's XeSS / AMD FSR formula): -0.585, -1.0, -1.585.
@@ -29,9 +29,9 @@
 //! magnification, not anisotropic).
 //!
 //! Timing: `auto` and `auto-soft` read the active render/display ratio at the
-//! moment `host::make` builds the sampler (`dlss::resetting` / `dlss::dispatch`
-//! populate the ratio). Samplers created before the first upscaler reset or
-//! dispatch receive offset `0.0` until recreated; static samplers in root
+//! moment `host::make` builds the sampler. Startup uses the selected
+//! backend's provisional scale. The size hook and dispatch replace it with
+//! the active render width divided by output width. Static samplers in root
 //! signatures are not touched. One INFO line logs the mode; once, after 30 s
 //! or 256 samplers, a second logs the histogram of incoming title biases and
 //! changed/kept counts, after which the enabled path is lock-free.
@@ -51,7 +51,7 @@ const SUMMARY_AFTER: Duration = Duration::from_secs(30);
 /// The most an offset can be (the D3D12 range's size).
 const MAX_OFFSET: f32 = 16.0;
 
-/// The scene's width over the display's width while DLSS/FSR is active, as f32
+/// The scene's width over the display's width while DLSS/FSR/XeSS is active, as f32
 /// bits (`0`: upscaler off or unknown). Updated by `crate::dlss` via [`set_scale`].
 static RENDER_RATIO: AtomicU32 = AtomicU32::new(0);
 /// Set once the one-time histogram summary has been logged so steady-state
@@ -100,7 +100,7 @@ fn render_ratio() -> Option<f32> {
     if bits != 0 {
         return Some(f32::from_bits(bits));
     }
-    crate::dlss::wanted().then(crate::dlss::render_ratio).flatten()
+    crate::dlss::render_ratio()
 }
 
 fn describe(mode: Mode) -> String {

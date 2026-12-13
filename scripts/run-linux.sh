@@ -8,6 +8,7 @@ usage() {
 Usage: scripts/run-linux.sh [options] [-- extra vodka.exe args]
 
   --resolution WxH    output size or auto, e.g. 3440x1440 or 5120x1440 (see scripts/lib/resolutions.txt)
+  --aniso N           minimum anisotropic filtering for eligible textures (off, 2, 4, 8, 16)
   --4k | --1440p      shortcuts for 3840x2160 or 2560x1440
   --hdr | --sdr       Wayland HDR10 on/off (default: on under Wayland)
   --hud               MangoHud overlay (F9 toggles it)
@@ -53,6 +54,7 @@ log_file="/tmp/vodka_amd_play.log"
 extra_args=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --aniso) LARP_ANISO_MIN="${2:?--aniso requires off, 2, 4, 8 or 16}"; shift 2 ;;
         --4k) res_mode="3840x2160"; shift ;;
         --1440p) res_mode="2560x1440"; shift ;;
         --resolution) res_mode="${2:?--resolution requires WxH}"; shift 2 ;;
@@ -69,6 +71,12 @@ while [[ $# -gt 0 ]]; do
         *) extra_args+=("$1"); shift ;;
     esac
 done
+
+case "${LARP_ANISO_MIN:-off}" in
+    off|0) unset LARP_ANISO_MIN ;;
+    2|4|8|16) export LARP_ANISO_MIN ;;
+    *) echo "error: --aniso or LARP_ANISO_MIN must be off, 2, 4, 8 or 16" >&2; exit 2 ;;
+esac
 
 # --check collects problems instead of stopping at the first one.
 check_failures=0

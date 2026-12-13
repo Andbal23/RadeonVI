@@ -287,9 +287,8 @@ pub(crate) fn create(desc: *const u8) -> (Context, u32) {
         runs = running.as_deref().unwrap_or("?"),
         "FSR: the title's upscaler context made"
     );
-    if title.max_render[0] > 0 && title.max_upscale[0] > 0 {
-        crate::mip_bias::set_scale(Some(title.max_render[0] as f32 / title.max_upscale[0] as f32));
-    }
+    // max_render describes capacity. The shared size hook and dispatch
+    // know the active rectangle used to select texture mips.
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = running;
     (Context { runtime: Some(Arc::new(Runtime { context: Mutex::new(context) })) }, ffx::OK)
 }
@@ -478,9 +477,6 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         }
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
-        if title.render[0] > 0 && title.upscale[0] > 0 {
-            crate::mip_bias::set_scale(Some(title.render[0] as f32 / title.upscale[0] as f32));
-        }
         // The frame's depth, motion vectors and camera, for the frame
         // generated at its present.
         crate::dlssfg::dispatched(

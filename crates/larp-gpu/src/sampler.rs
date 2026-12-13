@@ -24,6 +24,43 @@ pub(crate) fn secondary_on() -> bool {
     })
 }
 
+/// Optional floor for already anisotropic texture samplers. Leave static
+/// samplers, shadow comparisons and non-mipmapped effects as authored.
+fn aniso_floor(value: &str) -> u32 {
+    match value.trim() {
+        "2" => 2,
+        "4" => 4,
+        "8" => 8,
+        "16" => 16,
+        _ => 0,
+    }
+}
+
+fn raise_anisotropy(mut desc: D3D12_SAMPLER_DESC, floor: u32) -> D3D12_SAMPLER_DESC {
+    if desc.Filter == D3D12_FILTER_ANISOTROPIC
+        && desc.ComparisonFunc == D3D12_COMPARISON_FUNC_NEVER
+        && desc.MinLOD < desc.MaxLOD
+        && desc.MaxAnisotropy < floor
+    {
+        desc.MaxAnisotropy = floor;
+    }
+    desc
+}
+
+pub(crate) fn texture_filter(desc: D3D12_SAMPLER_DESC) -> D3D12_SAMPLER_DESC {
+    static FLOOR: OnceLock<u32> = OnceLock::new();
+    let floor = *FLOOR.get_or_init(|| std::env::var("LARP_ANISO_MIN").map_or(0, |v| aniso_floor(&v)));
+    if floor == 0 {
+        return desc;
+    }
+    let out = raise_anisotropy(desc, floor);
+    if out.MaxAnisotropy != desc.MaxAnisotropy {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!("LARP_ANISO_MIN: first eligible sampler raised from {}x to {floor}x", desc.MaxAnisotropy));
+    }
+    out
+}
+
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Fields {
@@ -244,6 +281,39 @@ mod diag {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anisotropy_floor_is_opt_in_and_never_weakens_a_sampler() {
+        for v in ["", "off", "-1", "3", "17", "32", "invalid"] {
+            assert_eq!(aniso_floor(v), 0);
+        }
+        for v in [2, 4, 8, 16] {
+            assert_eq!(aniso_floor(&v.to_string()), v);
+        }
+        let base = D3D12_SAMPLER_DESC {
+            Filter: D3D12_FILTER_ANISOTROPIC,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            MaxAnisotropy: 4,
+            MipLODBias: -0.75,
+            MaxLOD: 12.0,
+            ..Default::default()
+        };
+        for floor in [0, 2, 4, 8, 16] {
+            let out = raise_anisotropy(base, floor);
+            assert_eq!(out.MaxAnisotropy, floor.max(4));
+            assert_eq!(out.MipLODBias, base.MipLODBias);
+        }
+        for desc in [
+            D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR, ..base },
+            D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_COMPARISON_ANISOTROPIC, ..base },
+            D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MINIMUM_ANISOTROPIC, ..base },
+            D3D12_SAMPLER_DESC { Filter: D3D12_FILTER_MAXIMUM_ANISOTROPIC, ..base },
+            D3D12_SAMPLER_DESC { ComparisonFunc: D3D12_COMPARISON_FUNC_LESS, ..base },
+            D3D12_SAMPLER_DESC { MaxLOD: 0.0, ..base },
+        ] {
+            assert_eq!(raise_anisotropy(desc, 16).MaxAnisotropy, 4);
+        }
+    }
 
     /// A console description with these two bias words and nothing else.
     fn described(first: f32, second: f32) -> [u32; 27] {
