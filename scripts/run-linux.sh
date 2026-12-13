@@ -432,7 +432,19 @@ export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-$dll_overrides}"
 data_root="${LARP_DATA_LINUX:-${XDG_DATA_HOME:-$HOME/.local/share}/vodka-linux-amd/data}"
 cache_root="${LARP_CACHE_LINUX:-${XDG_CACHE_HOME:-$HOME/.cache}/vodka-linux-amd}"
 if [[ "$mode" == "run" ]]; then
-    mkdir -p "$data_root" "$cache_root/mesa-cache" "$cache_root/vkd3d-cache"
+    mkdir -p "$data_root/7952987A" "$cache_root/mesa-cache" "$cache_root/vkd3d-cache"
+    # Seed crisp, sharp RadeonVI visual defaults on first launch (without locking F10 toggles).
+    if [[ ! -f "$data_root/7952987A/settings.ini" ]]; then
+        cat > "$data_root/7952987A/settings.ini" <<'EOF'
+frame_rate = 60
+upscaler = fsr
+upscaler_mode = balanced
+upscaler_sharpening = 0.4
+depth_of_field = off
+heat_haze = off
+motion_blur = off
+EOF
+    fi
 fi
 export LARP_DATA_DIR="${LARP_DATA_DIR:-Z:${data_root//\//\\}}"
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-Z:${cache_root//\//\\}}"
@@ -463,7 +475,7 @@ export LARP_AMD_GRAPHICS_REPLACE="${LARP_AMD_GRAPHICS_REPLACE:-1}"
 export LARP_PERF_OVERLAY="${LARP_PERF_OVERLAY:-0}"
 export LARP_OBJECT_DIRECT="${LARP_OBJECT_DIRECT:-0}"
 export LARP_ULTRAWIDE
-export LARP_MIP_BIAS="${LARP_MIP_BIAS:-off}"
+export LARP_MIP_BIAS="${LARP_MIP_BIAS:-auto-soft}"
 export LARP_WEATHER_FIX="${LARP_WEATHER_FIX:-1}"
 export LARP_NO_LIVE_QUADS="${LARP_NO_LIVE_QUADS:-0}"
 export LARP_DEFER_LISTS="${LARP_DEFER_LISTS:-1}"
