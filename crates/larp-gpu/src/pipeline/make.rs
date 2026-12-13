@@ -809,6 +809,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         }
     }
     start(p, REQUESTED);
+    // A worker can finish while the request takes the queue lock, or
+    // start can build synchronously. Do not book a wait or its budget.
+    if let Some(made) = p.made.get() {
+        return made.as_ref();
+    }
     if p.shaders.iter().any(|shader| shader.cull) {
         wait_for(p, frame);
     } else if waits_for_all() {

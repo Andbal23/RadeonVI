@@ -358,3 +358,20 @@ fn masks_the_observed_word_only() {
     };
     assert!(zero_reference.holds_for(u64::MAX));
 }
+
+#[test]
+fn streamed_parts_keep_replays_local_and_stop_at_waits() {
+    let mut parts = vec![(vec![], vec![10], vec![0])];
+    let replay = super::append_parts(&mut parts, [(vec![], 20), (vec![], 30)].into_iter());
+    assert_eq!(replay, Some((0, 1..3)));
+    let (entry, range) = replay.unwrap();
+    parts[entry].2.extend(range);
+    let waited = [(vec![], 40), (vec![1], 50), (vec![], 60), (vec![2], 70)];
+    assert_eq!(super::append_parts(&mut parts, waited.into_iter()), None);
+    assert_eq!(parts, [
+        (vec![], vec![10, 20, 30, 40], vec![0, 1, 2, 1, 2, 3]),
+        (vec![1], vec![50, 60], vec![0, 1]),
+        (vec![2], vec![70], vec![0]),
+    ]);
+    assert_eq!(super::append_parts(&mut parts, [(vec![], 80)].into_iter()), Some((2, 1..2)));
+}

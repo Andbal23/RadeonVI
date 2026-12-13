@@ -126,12 +126,15 @@ impl Marks {
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
         let mut verdict = Verdict::InPlace;
         for s in stripes_of(from, to) {
-            let (Some(c), Some(d)) = (self.copy.get(s), self.direct.get(s)) else { return Verdict::CopyPending };
-            let (c, d) = (c.load(Relaxed), d.load(Relaxed));
-            if !may_write(c, d, finished, cut) {
-                if c > finished {
-                    return Verdict::CopyPending;
-                }
+            // Queued copies take priority. Avoid touching the second mark
+            // array for pending stripes, or after a direct conflict when
+            // only a pending copy can still change the verdict.
+            let Some(c) = self.copy.get(s) else { return Verdict::CopyPending };
+            let c = c.load(Relaxed);
+            if c > finished {
+                return Verdict::CopyPending;
+            }
+            if verdict == Verdict::InPlace && !may_write(c, self.direct[s].load(Relaxed), finished, cut) {
                 verdict = Verdict::InFlight;
             }
         }
@@ -225,43 +228,18 @@ pub(super) fn post_cut() -> bool {
     CUT.load(Acquire) != EXECUTED.load(Acquire)
 }
 
-// Keep large uploads contiguous when their blocks agree. A single busy
-// stripe should not force a multi-MiB announcement through staging.
-// Each run is decided under the feed lock after flushing older writes.
-const BLOCK: usize = 256 << 10;
-
-impl Marks {
-    fn first_run(&self, from: usize, to: usize, finished: u64, cut: u64) -> (usize, Verdict) {
-        let mut end = (from + BLOCK).min(to);
-        let first = self.check(from, end, finished, cut);
-        while end < to {
-            let next = (end + BLOCK).min(to);
-            if self.check(end, next, finished, cut) != first {
-                break;
-            }
-            end = next;
-        }
-        (end, first)
+/// Heap offsets `[from, to)` (`from < to`): whether they may be written in
+/// place now. Under the feed's lock. Counted.
+pub(super) fn may(from: usize, to: usize) -> bool {
+    let Some(m) = MARKS.get() else { return false };
+    // P0: decided after a cut but before its execute, a write stamped
+    // `CUT + 1` would land ahead of that submission's GPU reads.
+    if post_cut() {
+        COUNTS[4].fetch_add(1, Relaxed);
+        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
+        return false;
     }
-}
-
-/// End and direct eligibility of the next contiguous run. Count only
-/// bytes actually consumed, never the block inspected ahead.
-pub(super) fn next_run(from: usize, to: usize) -> (usize, bool) {
-    let Some(m) = MARKS.get() else { return (to, false) };
-    // A write after a cut could land ahead of that submission's reads.
-    let (to, verdict) = if post_cut() {
-        (to, Verdict::InFlight)
-    } else {
-        let finished = crate::host::finished();
-        let cut = CUT.load(Relaxed);
-        static SPLIT: OnceLock<bool> = OnceLock::new();
-        if to - from > BLOCK && *SPLIT.get_or_init(|| std::env::var("RADEONVI_SPLIT_UPLOADS").as_deref() == Ok("1")) {
-            m.first_run(from, to, finished, cut)
-        } else {
-            (to, m.check(from, to, finished, cut))
-        }
-    };
+    let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
     let bytes = (to - from) as u64;
     match verdict {
         Verdict::InPlace => {}
@@ -274,7 +252,7 @@ pub(super) fn next_run(from: usize, to: usize) -> (usize, bool) {
             COUNTS[5].fetch_add(bytes, Relaxed);
         }
     }
-    (to, verdict == Verdict::InPlace)
+    verdict == Verdict::InPlace
 }
 
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
@@ -416,30 +394,13 @@ mod tests {
     use super::{Marks, PENDING, SPAN, Verdict, mapped_heap_allowed, may_write};
 
     #[test]
-    fn large_upload_runs_preserve_stripe_guards_and_exact_coverage() {
-        use super::BLOCK;
-        let end = 5 * BLOCK + 123;
-        let m = Marks::new(end);
-        m.sent(std::iter::once((0, end as u64)), 1);
-        m.queued(2 * BLOCK + SPAN, 2 * BLOCK + SPAN + 1);
-        m.wrote(4 * BLOCK + SPAN, 4 * BLOCK + SPAN + 1, 1);
-        let mut at = 13;
-        let mut runs = Vec::new();
-        while at < end {
-            let (next, verdict) = m.first_run(at, end, 1, 2);
-            assert!(next > at && next <= end);
-            assert_eq!(m.check(at, next, 1, 2), verdict);
-            runs.push((next, verdict));
-            at = next;
-        }
-        assert_eq!(runs, [
-            (2 * BLOCK + 13, Verdict::InPlace),
-            (3 * BLOCK + 13, Verdict::CopyPending),
-            (4 * BLOCK + 13, Verdict::InPlace),
-            (5 * BLOCK + 13, Verdict::InFlight),
-            (end, Verdict::InPlace),
-        ]);
-        assert_eq!(m.first_run(13, end, 0, 2), (end, Verdict::CopyPending));
+    fn pending_copy_after_a_busy_stripe_still_takes_priority() {
+        let m = Marks::new(3 * SPAN);
+        m.sent(std::iter::once((0, (2 * SPAN) as u64)), 1);
+        m.wrote(0, SPAN, 1);
+        assert_eq!(m.check(0, 2 * SPAN, 1, 2), Verdict::InFlight);
+        assert_eq!(m.check(0, 3 * SPAN, 1, 2), Verdict::CopyPending);
+        assert_eq!(m.check(0, 4 * SPAN, 2, 2), Verdict::CopyPending);
     }
 
     #[test]
