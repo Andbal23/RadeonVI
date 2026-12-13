@@ -713,7 +713,7 @@ pub const SETTINGS: &[Setting] = &[
         target: field(0x56C, Kind::Bool),
         choices: SWITCH,
         when: When::Reset,
-        env: None,
+        env: Some("LARP_MOTION_BLUR"),
     },
     Setting {
         key: "motion_blur_limit",

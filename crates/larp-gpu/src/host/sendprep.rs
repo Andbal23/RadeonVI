@@ -178,7 +178,7 @@ struct Summary {
 /// to the card is counted among the writes: copies that meet the flights'
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
-fn summary(hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
+fn summary<'a>(hosts: impl Iterator<Item = &'a super::HostList>, line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) -> Summary {
     use super::Step;
     let mut s = Summary::default();
     for h in hosts {
@@ -341,14 +341,17 @@ fn plan_with(lists: &[This], threshold: u64) -> Plan {
         add(CUT_TWICE, 1);
         return Plan { bounds: vec![0, n], hosts: Vec::new(), summaries: Vec::new() };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    let mut counts = Vec::with_capacity(n);
     let (written, by_copy) = {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
+    let sums: Vec<Summary> = lists.iter().map(|&list| {
+        let hosts = crate::list::host_lists_of(list);
+        let mut count = 0;
+        let hosts = hosts.inspect(|_| count += 1);
         let mut summary = summary(hosts, Some((&written, &by_copy)));
+        counts.push(count);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
@@ -544,9 +547,14 @@ pub(super) fn begin() {
     });
 }
 
-/// `Host::submit`: a run's steps have run.
-pub(super) fn prepared() {
-    if mode() == OFF {
+// Live statistics use only the first and last completion time. Report
+// mode models every possible cut and needs all intermediate timestamps.
+fn sample_run(m: u8, index: usize, runs: usize) -> bool {
+    m == REPORT || (m == LIVE && (index == 0 || index + 1 == runs))
+}
+
+pub(super) fn prepared(index: usize, runs: usize) {
+    if !sample_run(mode(), index, runs) {
         return;
     }
     CALL.with(|c| {
@@ -717,6 +725,18 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_only_live_endpoints_but_keep_every_report_boundary() {
+        for n in [0, 1, 2, 3, 1024] {
+            let count = |mode| (0..n).filter(|&i| sample_run(mode, i, n)).count();
+            assert_eq!(count(OFF), 0);
+            assert_eq!(count(LIVE), n.min(2));
+            assert_eq!(count(REPORT), n);
+        }
+        assert!(sample_run(LIVE, 1023, 1024));
+        assert!(!sample_run(LIVE, 1022, 1024));
+    }
 
     #[test]
     fn only_heavy_batches_are_split_at_title_list_boundaries() {

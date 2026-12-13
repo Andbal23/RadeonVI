@@ -11168,7 +11168,7 @@ impl Host {
         let mut lists = SUBMIT_LISTS.take();
         lists.clear();
         if lists.capacity() < 2 * runs.len() {
-            lists.reserve(2 * runs.len() - lists.capacity());
+            lists.reserve(2 * runs.len());
         }
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
@@ -11323,7 +11323,7 @@ impl Host {
                 }
             }
             list.run_deferred(&mut batch);
-            sendprep::prepared();
+            sendprep::prepared(i, runs.len());
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             #[cfg(feature = "diagnostics")]
             if let Some(firsts) = &mut firsts {

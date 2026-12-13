@@ -1,5 +1,10 @@
 # Changelog
 
+## RadeonVI 0.7.4
+
+- Iterate closed command lists directly during queue planning, avoiding a temporary allocation for each list. Sample only the first and last list completion in live split submissions. Report mode still records every completion.
+- Accept `LARP_MOTION_BLUR=on|off` when applying launcher profiles. Leave the existing settings file in control when unset.
+
 ## RadeonVI 0.7.3
 
 - Keep common ReBAR write batches on the stack. Protect the full destination when consecutive uploads merge or use staging padding across a stripe boundary.
