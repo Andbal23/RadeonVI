@@ -495,6 +495,7 @@ export default {
   "Look Behind": "Arkaya bak",
   "Look behind on foot and in vehicles (C or Middle Click).": "Yayayken ve araçta arkaya bakmanızı sağlar (C veya orta tık).",
   "Looking for LarpCity saves…": "LarpCity kayıtları aranıyor…",
+  "Low Latency (Reflex/XeLL)": "Düşük gecikme (Reflex/XeLL)",
   "Low": "Düşük",
   "Lower this if you run out of video memory.": "Ekran kartı belleğiniz yetmiyorsa bu değeri düşürün.",
   "Lower this to show fewer distant objects and improve FPS.": "Uzaktaki nesnelerin sayısını azaltıp FPS'yi artırmak için bu değeri düşürün.",

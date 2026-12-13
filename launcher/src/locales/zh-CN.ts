@@ -564,6 +564,7 @@ export default {
   "Look Behind": "向后看",
   "Look behind on foot and in vehicles (C or Middle Click).": "步行或驾驶载具时向后看（C 或鼠标中键）。",
   "Looking for LarpCity saves…": "正在查找 LarpCity 存档…",
+  "Low Latency (Reflex/XeLL)": "低延迟 (Reflex/XeLL)",
   "Low": "低",
   "Lower this if you run out of video memory.": "显存不足时，请调低此项。",
   "Lower this to show fewer distant objects and improve FPS.": "调低此项可减少远处显示的物体，提高帧率。",

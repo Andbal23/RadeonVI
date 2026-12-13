@@ -495,6 +495,7 @@ export default {
   "Look Behind": "النظر للخلف",
   "Look behind on foot and in vehicles (C or Middle Click).": "النظر للخلف على الأقدام وفي المركبات (C أو زر الماوس الأوسط).",
   "Looking for LarpCity saves…": "جارٍ البحث عن ملفات حفظ LarpCity…",
+  "Low Latency (Reflex/XeLL)": "زمن استجابة منخفض (Reflex/XeLL)",
   "Low": "منخفض",
   "Lower this if you run out of video memory.": "اخفض هذه القيمة إذا نفدت ذاكرة الفيديو.",
   "Lower this to show fewer distant objects and improve FPS.": "اخفض هذه القيمة لعرض عدد أقل من الأجسام البعيدة ورفع معدل الإطارات.",

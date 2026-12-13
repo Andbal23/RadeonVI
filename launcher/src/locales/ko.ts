@@ -573,6 +573,7 @@ export default {
   "Look Behind": "뒤돌아보기",
   "Look behind on foot and in vehicles (C or Middle Click).": "도보 및 차량 탑승 시 뒤를 돌아봅니다 (C 또는 휠클릭).",
   "Looking for LarpCity saves…": "LarpCity 세이브 찾는 중…",
+  "Low Latency (Reflex/XeLL)": "저지연 (Reflex/XeLL)",
   "Low": "낮음",
   "Lower this if you run out of video memory.": "비디오 메모리가 부족하면 이 값을 낮추세요.",
   "Lower this to show fewer distant objects and improve FPS.": "이 값을 낮추면 멀리 있는 물체가 적게 표시되어 FPS가 높아집니다.",
