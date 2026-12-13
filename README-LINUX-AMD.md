@@ -6,6 +6,23 @@
 
 ---
 
+## Texture detail and profiling
+
+Try `scripts/run-linux.sh --resolution 3440x1440 --sdr --aniso 8` for more detail on oblique surfaces.
+The choices are `off`, `2`, `4`, `8` and `16`. You can also set `LARP_ANISO_MIN=8` in linux.env.
+Off keeps the original values. This sets a minimum for existing dynamic anisotropic samplers
+with a mip range. It leaves stronger filters, comparison and reduction samplers, static samplers
+and other effects unchanged. Higher filtering can increase GPU cost. Check `scripts/verify-log.sh`
+for the first sampler that actually changed.
+
+For A/B tests, `scripts/auto-bench.py --aniso 8` passes the override through to the engine.
+The report includes memory activity, memory clock, GPU power, junction and memory temperatures
+when the AMD driver exposes those counters. All are device-wide.
+For local diagnostics without a working MangoHud log, set `LARP_LOG_PRESENT_US=1` and
+`LARP_LOG=info`. The engine reports consecutive Present intervals in microseconds in each
+completed reporting window. These are CPU-side timings at Present return, exclude generated
+frames and do not replace the MangoHud CSV required for PortWatch evidence.
+
 ## Linux and AMD support
 
 RadeonVI uses Mesa RADV and vkd3d-proton for Direct3D 12 on Linux. The build produces replacement shaders for both supported descriptor heap sizes. Runtime options include FSR, HDR10 on compatible Wayland displays and an optional performance overlay.

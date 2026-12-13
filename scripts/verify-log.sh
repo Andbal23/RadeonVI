@@ -55,6 +55,11 @@ if [[ -n "$mip_sum" ]]; then
     fi
 fi
 
+aniso=$(grep -m1 -o 'LARP_ANISO_MIN: first eligible sampler raised .*' "$log_file" || true)
+if [[ -n "$aniso" ]]; then
+    echo "    Anisotropy:  ${aniso#LARP_ANISO_MIN: }"
+fi
+
 untrans_count=$(grep -c "shader: does not translate" "$log_file" || true)
 quad_miss=$(grep -c "quad mask variant: none" "$log_file" || true)
 echo "    Untranslated Shaders: $untrans_count | Quad-Mask Missing: $quad_miss"

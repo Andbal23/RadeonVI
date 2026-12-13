@@ -56,6 +56,7 @@ PHASES = ["overall", "static", "spin"]
 GPU_METRICS = [
     "vram_peak_mb", "vram_median_mb", "vram_slope_mb_min", "gtt_peak_mb", "rss_peak_mb",
     "gpu_temp_max_c", "sclk_mean_mhz", "gpu_busy_mean_pct",
+    "junction_max_c", "mem_temp_max_c", "mem_busy_mean_pct", "power_mean_w", "mclk_mean_mhz",
 ]
 META_KEYS = ["git_commit", "git_dirty", "proton_version", "vkd3d_proton", "mesa", "kernel", "fsr4", "fsr4_provider", "fsr_runs"]
 COMPARE_METRICS = ["avg_fps", "p1_low_fps", "p01_low_fps", "delta_p95_ms", "spikes_50"]

@@ -1,5 +1,12 @@
 # Changelog
 
+## RadeonVI 0.7.3
+
+- Keep common ReBAR write batches on the stack. Protect the full destination when consecutive uploads merge or use staging padding across a stripe boundary.
+- Use active tile-aligned widths for FSR and XeSS texture detail, including ultrawide output. Preserve compatibility with shader translations from RadeonVI 0.7.2.
+- Add an optional minimum anisotropic filtering level for dynamic texture samplers in the GTK launcher and Linux scripts. The default keeps original filtering.
+- Report more AMD sensor readings when available and support opt-in logging of engine Present intervals.
+
 ## 0.7.0 - Camera controls, background saves and experimental Radeon support
 
 ### Camera and launcher

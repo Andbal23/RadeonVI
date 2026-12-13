@@ -528,13 +528,28 @@ def find_amdgpu_card() -> Path | None:
 
 
 class GpuSampler:
-    """VRAM/GTT use, edge temperature and shader clock of one amdgpu card."""
+    """Device-wide memory, load and hwmon telemetry for one amdgpu card."""
 
     def __init__(self, device: Path | None = None):
         self.device = device or find_amdgpu_card()
         self.hwmon = None
         if self.device is not None:
             self.hwmon = next(iter(sorted((self.device / "hwmon").glob("hwmon*"))), None)
+        # AMD hwmon slots differ across cards. Read optional sensors by
+        # label once, keeping the legacy edge/sclk fallback for old drivers.
+        self.sensors = {}
+        if self.hwmon is not None:
+            labels = {"junction": ("junction_c", 1e3), "mem": ("mem_temp_c", 1e3),
+                      "mclk": ("mclk_mhz", 1e6)}
+            for pattern in ("temp*_label", "freq*_label"):
+                for path in self.hwmon.glob(pattern):
+                    try:
+                        label = path.read_text().strip().lower()
+                    except OSError:
+                        continue
+                    if label in labels:
+                        key, scale = labels[label]
+                        self.sensors[key] = (path.with_name(path.name.removesuffix("_label") + "_input"), scale)
         self.vram_total_mb = (_read_int(self.device / "mem_info_vram_total") or 0) // (1 << 20) if self.device else 0
         self.gtt_total_mb = (_read_int(self.device / "mem_info_gtt_total") or 0) // (1 << 20) if self.device else 0
 
@@ -551,7 +566,19 @@ class GpuSampler:
         busy = _read_int(self.device / "gpu_busy_percent")
         if busy is not None:
             s["busy_pct"] = busy
+        mem_busy = _read_int(self.device / "mem_busy_percent")
+        if mem_busy is not None and 0 <= mem_busy <= 100:
+            s["mem_busy_pct"] = mem_busy
         if self.hwmon is not None:
+            for key, (path, scale) in self.sensors.items():
+                value = _read_int(path)
+                if value is not None:
+                    s[key] = round(value / scale, 1)
+            power = _read_int(self.hwmon / "power1_average")
+            if power is None:
+                power = _read_int(self.hwmon / "power1_input")
+            if power is not None and power >= 0:
+                s["power_w"] = round(power / 1e6, 1)
             temp = _read_int(self.hwmon / "temp1_input")
             if temp is not None:
                 s["temp_c"] = round(temp / 1000.0, 1)
@@ -651,6 +678,16 @@ def summarize_samples(samples: list[dict], t0: float | None = None, t1: float | 
     busy = [s["busy_pct"] for s in win if "busy_pct" in s]
     if busy:
         out["gpu_busy_mean_pct"] = round(statistics.fmean(busy), 1)
+    for key, metric, aggregate in [
+        ("junction_c", "junction_max_c", max),
+        ("mem_temp_c", "mem_temp_max_c", max),
+        ("mem_busy_pct", "mem_busy_mean_pct", statistics.fmean),
+        ("power_w", "power_mean_w", statistics.fmean),
+        ("mclk_mhz", "mclk_mean_mhz", statistics.fmean),
+    ]:
+        values = [s[key] for s in win if key in s]
+        if values:
+            out[metric] = round(aggregate(values), 1)
     return out
 
 

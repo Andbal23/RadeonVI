@@ -209,6 +209,7 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("PORTWATCH_EXE_NAME") or pw.DEFAULT_EXE_NAME,
         help="Game process name for the PortWatch frame log and the RAM sampler (the build's exe_name; default vodka.exe)",
     )
+    p.add_argument("--aniso", choices=["off", "2", "4", "8", "16"], help="Override the minimum texture anisotropy for this run")
     p.add_argument("--fps-cap", type=int, default=60, help="Frame-rate cap (default: 60)")
     p.add_argument("--upscaler", default=None, choices=["off", "fsr", "xess", "dlss"])
     p.add_argument("--mode", default=None, choices=["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"])
@@ -817,6 +818,8 @@ def main() -> int:
 
     res_flags = [args.res] if args.res.startswith("--") else ["--resolution", args.res]
     cmd = [str(run_sh), *res_flags, args.hdr, "--log", str(log_path)]
+    if args.aniso is not None:
+        cmd.extend(["--aniso", args.aniso])
     if args.profile:
         cmd.append("--card-times")
 
@@ -1187,6 +1190,7 @@ def main() -> int:
         "fg": args.fg,
         "fg_backend": args.fg_backend,
         "fps_cap": args.fps_cap,
+        "aniso_override": args.aniso,
         "overlay": not args.no_overlay,
         "in_world": in_world,
         "fatal": fatal,

@@ -15213,6 +15213,15 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        // A/B diagnostics on hosts where the Vulkan overlay cannot log.
+        // Emit the existing batch in order before sorting it for percentiles.
+        // These are engine Present intervals, excluding generated frames.
+        static LOG_INTERVALS: OnceLock<bool> = OnceLock::new();
+        if !times.is_empty()
+            && *LOG_INTERVALS.get_or_init(|| std::env::var("LARP_LOG_PRESENT_US").as_deref() == Ok("1"))
+        {
+            tracing::info!("engine present intervals (us): {times:?}");
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
