@@ -19,23 +19,28 @@
 
 **RadeonVI** (`vodka-linux-amd`) is a Linux-first, AMD Radeon (RDNA 2 / RDNA 3) Xbox Series compatibility and performance engine forked from [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`, originally derived from `larp` / `VIctory`).
 
-Where upstream compatibility layers focus exclusively on Windows + NVIDIA hardware, **RadeonVI** is engineered from the shader compiler up for **Mesa RADV (ACO)**, **GE-Proton + ntsync**, **Resizable BAR**, and **Native Wayland 10-bit HDR10** — targeting **Xbox Series X visual parity**, zero shader drops, rock-solid frame pacing (`1%` / `0.1%` lows), and native desktop tooling on Linux.
+RadeonVI targets Mesa RADV, GE-Proton, Resizable BAR and Wayland HDR10. The Linux launcher includes six ultrawide presets, FSR controls and an experimental direct buffer upload option. [Read the fork comparison and ultrawide test results](docs/ultrawide-amd.md).
 
 > **Legal & Asset Notice:** This repository contains **zero** copyrighted game executables, assets, saves, shader caches, or proprietary SDK binaries. Supply your own legally obtained Xbox Series title copy. Replacement HLSL shaders are written from scratch or adapted from the layer's own translation pipeline under GPLv3.
 
 ---
 
-## Why RadeonVI Exists
+## Downloads
 
-| Subsystem | Upstream Windows Layers | **RadeonVI** (Linux + AMD RADV) |
-| :--- | :--- | :--- |
-| **Build & Shader Pipeline** | Windows MSVC host; 1M heap; skips graphics shader replacements on non-NVIDIA | **Native Linux cross-build** + dual `1M` / `2M` (`heap-2097152`) DXIL packs via Linux `dxc` (**104 active AMD shaders**) |
-| **RDNA 2 / 3 Shader Lowering** | Stock `min/max/med3/fract` + legacy NVIDIA assumptions | **`host_amd` RDNA lowering** + `FAST_F16` (`v_cvt_pkrtz_f16_f32`) + **`[WaveSize(64)]` / partial-wave FP16 `half_sum`** -> **0 dropped dispatches** |
-| **Ray Tracing (RADV ACO)** | Multiple `RayQuery` objects per shader allocate separate 1 KB LDS stacks on RADV | **Unified single-`RayQuery` lowering** (2x wave occupancy & -50% VGPRs in RADV ACO) + scoped UAV barriers + pooled PostBuild scratch |
-| **G-Buffer Foliage & Character Faces** | Disabled graphics replacements or full-draw alpha artifacts | **Exact quad-sample mask variant translation** + AMD foliage shaders unlocked at **100% 4K visual parity** + safe translated face/hair |
-| **Memory & PCIe Transfers** | GTT staging copies over `copy_queue` + `VirtualQuery` NVIDIA DXCache stalls | **Stripe-guarded ReBAR `GPU_UPLOAD` FedHeap** (upstream `LARP_HEAP_DIRECT`, on by default in `run-linux.sh`), inline graphics-prelude small uploads, `LARP_ALIAS_SHARE=1`, aggressive VRAM trim |
-| **Display, Capture & FSR** | SDR XWayland fallback + blocking synchronous screenshot dumps | **Native Wayland HDR10 (`1499 nits`, `G2084_NONE_P2020`)**, async PQ-to-sRGB LUT PNG capture, **FSR 3.1.6** startup mip-bias (`-0.585` / `-0.788`) & FG disocclusion fix |
-| **Desktop Experience** | PowerShell scripts + Edge WebView2 Windows launcher | **Native GTK4 + Libadwaita Launcher**, `.desktop` integration, MangoHud `--hud`, **PortWatch Labs** sanitized bundle exporter, hands-free `/dev/uinput` 360° A/B harness |
+- [English launcher AppImage](https://github.com/Andbal23/RadeonVI-Launcher/releases/latest/download/RadeonVI-Launcher-x86_64.AppImage)
+- [Linux engine bundles and SHA256SUMS](https://github.com/Andbal23/RadeonVI/releases/latest)
+
+Make the AppImage executable, start it and choose the engine in Setup. Game files and vendor runtimes are supplied separately. The GTK launcher below is available in source checkouts.
+
+## Linux and AMD features
+
+| Area | RadeonVI |
+| --- | --- |
+| Build | Linux cross-build with separate 1M and 2M replacement DXIL packs |
+| Graphics | RDNA shader lowering, quad-mask variants, a shared RayQuery and FSR upscaling |
+| Streaming | Stripe-guarded ReBAR heap writes, optional direct buffer writes and per-slice texture upload scratch reuse |
+| Display | Wayland HDR10, 16:10, ultrawide and 32:9 output, with separate UI sizing |
+| Desktop | GTK4 launcher, setup checks, benchmark history, log verification and PortWatch exports |
 
 ---
 
@@ -63,6 +68,9 @@ VODKA_RUNTIME_DIR="/path/to/vodka-runtime"   # fsr/, xess/, SDL3.dll
 
 ### 4. Launch Game or GTK4 Desktop UI
 ```bash
+# Launch at ultrawide resolution
+./scripts/run-linux.sh --resolution 3440x1440 --sdr
+
 # Launch 4K HDR10 directly via CLI (Wayland native HDR10 + RADV + FSR)
 ./scripts/run-linux.sh --4k --hdr
 

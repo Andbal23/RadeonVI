@@ -829,7 +829,7 @@ static RUN_OUTPUT: std::sync::Mutex<RunOutput> = std::sync::Mutex::new(RunOutput
 });
 
 /// The run's output size in `block` (its width and height at `at`): read at
-/// the first apply into `run`. A size the title does not list (16:10: asked
+/// the first apply into `run`. A size the title does not list (16:10 or ultrawide: asked
 /// for, or saved from a run that had `larp-ultrawide`'s any-resolution
 /// patches) without such patches in (`patched`, asked then: none asked
 /// for, or they declined) would leave the title on one of its own modes
@@ -919,7 +919,7 @@ fn listed_within(w: u32, h: u32) -> (u32, u32) {
 /// planes over (`larp_gpu` planes stretches each over the window). With an
 /// output other than 4K it is on at 4K, as the back-buffer budget sized for
 /// that output expects (`apps/larp` hooks' `backbuffer_budget`), also for a
-/// size the title does not list (16:10): `larp-ultrawide` reads this layer's
+/// size the title does not list (16:10 or ultrawide): `larp-ultrawide` reads this layer's
 /// detour of the settings apply as a fork that forces 3840x2160 here, and
 /// maps its UI from that size; at 4K it is
 /// off, as the stock budget expects (a flag the title saved from a run at

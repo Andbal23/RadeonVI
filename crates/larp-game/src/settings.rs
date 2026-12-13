@@ -177,21 +177,23 @@ pub fn title_lists(width: u32, height: u32) -> bool {
 /// The largest the title's UI plane (its second set of back buffers) gets
 /// for a `width` x `height` output, for the back-buffer budget: 3840x2160
 /// for the sizes it lists; for any other, the size `larp-ultrawide` lays
-/// the UI out at (4K proportions: at least 3840x2160 both ways, so
-/// 3840x2400 at 16:10), which on Series S its patches size the plane's
-/// target to. (`uiResolution` itself stays 3840x2160: `larp_hle`
-/// `ui_layout`.)
+/// the UI out at with default HUD scale, including the pause map adjustment
+/// at native scale. On Series S the patches set the plane's target to this
+/// size while `larp_hle` keeps `uiResolution` at 3840x2160.
 pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
     if width == 0 || height == 0 || title_lists(width, height) {
         return (3840, 2160);
     }
     let (w, h) = (f64::from(width), f64::from(height));
-    let k = (2160.0 / h)
+    let mut k = (2160.0 / h)
         .max(3840.0 / w)
         .max(1.0)
         .min(16384.0 / w.max(h));
     if (k - 1.0).abs() <= 1e-3 {
-        return (width, height);
+        if u64::from(width) * 9 == u64::from(height) * 16 {
+            return (width, height);
+        }
+        k = 1.01;
     }
     ((w * k).round() as u32, (h * k).round() as u32)
 }
@@ -363,16 +365,22 @@ pub const SETTINGS: &[Setting] = &[
         // becomes a listed one there, while the frame resets take the
         // setting as it is). rdev_init makes the window and the back
         // buffers at the config's size, once; nothing makes the back
-        // buffers again for a changed size. The 16:10 sizes are not in
-        // that list: `apps/larp` starts `larp-ultrawide`'s any-resolution
+        // buffers again for a changed size. For unlisted sizes (16:10
+        // and ultrawide), `apps/larp` starts `larp-ultrawide`'s any-resolution
         // patches for them, which put the size in the list and give the
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
+            c("5120x2160", size(5120, 2160)),
+            c("5120x1440", size(5120, 1440)),
             c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
+            c("3840x1600", size(3840, 1600)),
+            c("3840x1080", size(3840, 1080)),
+            c("3440x1440", size(3440, 1440)),
             c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
+            c("2560x1080", size(2560, 1080)),
             c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
             c("1680x1050", size(1680, 1050)),
@@ -730,7 +738,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("local_shadow_quality", "Local shadow quality", "Quality of the shadows of local lights.", 0x4b8, Kind::I32, QUALITY, When::Reset),
     untested("mirror_quality", "Mirror quality", "Quality of mirror reflections.", 0x4bc, Kind::I32, QUALITY, When::Reset),
     untested("particle_quality", "Particle quality", "Quality of particles.", 0x4c0, Kind::I32, QUALITY, When::Now),
-    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Reset),
+    untested("reflection_quality", "Reflection quality", "Quality of reflections.", 0x4c4, Kind::I32, QUALITY, When::Start("changing reflections during play can cause a crash")),
     untested("subsurface_scatter_quality", "Subsurface scattering", "Quality of subsurface scattering (skin and the like).", 0x4c8, Kind::I32, QUALITY, When::Reset),
     untested("tessellation", "Tessellation", "Tessellation level.", 0x4d0, Kind::I32, QUALITY, When::Now),
     untested("texture_quality", "Texture quality", "Texture quality; no reader of it was found.", 0x4d4, Kind::I32, QUALITY, When::Now),
@@ -827,9 +835,10 @@ mod tests {
     }
 
     #[test]
-    fn resolution_offers_the_titles_sizes_and_16_10_ones() {
+    fn resolution_offers_listed_and_patched_sizes_in_descending_order() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
         let sizes: Vec<(u32, u32)> = def.choices.iter().map(|c| size_of(c.value)).collect();
+        assert!(sizes.windows(2).all(|pair| pair[0] > pair[1]));
         for (w, h) in TITLE_SIZES {
             assert!(sizes.contains(&(w, h)), "{w}x{h}");
             assert!(title_lists(w, h));
@@ -838,20 +847,31 @@ mod tests {
             let (w, h) = size_of(c.value);
             assert_eq!(c.text, format!("{w}x{h}"));
             assert_eq!(output_choice(&c.text.to_uppercase()), Some((w, h)));
-            // Every size the title does not list is 16:10, inside
-            // larp-ultrawide's range (640-7680 x 360-4320).
+            // Only offer unlisted sizes covered by the hosted patches.
             if !title_lists(w, h) {
-                assert_eq!(w * 10, h * 16, "{w}x{h}");
+                assert!(w * 10 == h * 16 || w * 9 > h * 16, "{w}x{h}");
                 assert!((640..=7680).contains(&w) && (360..=4320).contains(&h));
             }
         }
         assert_eq!(ui_plane(2560, 1600), (3840, 2400));
         assert_eq!(ui_plane(1920, 1200), (3840, 2400));
-        assert_eq!(ui_plane(3840, 2400), (3840, 2400));
+        assert_eq!(ui_plane(3840, 2400), (3878, 2424));
+        assert_eq!(ui_plane(5120, 2160), (5171, 2182));
         assert_eq!(ui_plane(1920, 1080), (3840, 2160));
         assert_eq!(output_choice(" 2560x1600 "), Some((2560, 1600)));
         assert!(!title_lists(2560, 1600));
-        assert_eq!(output_choice("3440x1440"), None);
+        assert_eq!(output_choice("3441x1440"), None);
+    }
+
+    #[test]
+    fn ultrawide_preset_requests_the_any_resolution_patches_at_launch() {
+        let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
+        assert!(def.at_launch());
+        assert_eq!(def.env, Some("LARP_RESOLUTION"));
+        let (w, h) = output_choice(" 3440X1440 ").unwrap();
+        assert_eq!((w, h), (3440, 1440));
+        assert!(!title_lists(w, h));
+        assert_eq!(ui_plane(w, h), (5160, 2160));
     }
 
     #[test]

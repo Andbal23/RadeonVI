@@ -1400,11 +1400,32 @@ pub(super) fn startup_active() -> bool {
 
 const HOLD_EMPTY: Duration = Duration::from_secs(3);
 
+// Inspired by larp-amd 4.7.3 (#1140, #1142). Bound inactivity, not the
+// total compile time. Each wait owns its timer so even a failed progress
+// thread cannot strand the render-phase wait.
+#[derive(Default)]
+struct CompileWatch(Option<(u64, Instant)>);
+
+impl CompileWatch {
+    fn stalled(&mut self, waiting: u64, finished: u64, now: Instant) -> bool {
+        if waiting == 0 {
+            self.0 = None;
+            return false;
+        }
+        let (last, since) = self.0.get_or_insert((finished, now));
+        if *last != finished {
+            *last = finished;
+            *since = now;
+        }
+        now.duration_since(*since) >= Duration::from_secs(180)
+    }
+}
+
 /// Whether the title stands in [`wait_until_all_made`] (its watchdog is
 /// fed meanwhile, [`feeder`]).
 static AT_PHASES: AtomicBool = AtomicBool::new(false);
 
-/// Returns when no pipeline is queued or being made: called on the
+/// Waits for the queue to drain unless progress stalls for 180s. Called on the
 /// title's thread where the title itself waits for all its pipeline jobs,
 /// at the end of the routine that builds its render phases
 /// (`frame_render_phases_create`).
@@ -1423,7 +1444,19 @@ pub fn wait_until_all_made() {
     AT_PHASES.store(true, Ordering::Relaxed);
     AVAILABLE.notify_all();
     sync_driver_compiler_priority(true);
-    while WAITING.load(Ordering::Relaxed) > 0 {
+    let mut watch = CompileWatch::default();
+    loop {
+        let pending = WAITING.load(Ordering::Relaxed);
+        if pending == 0 {
+            break;
+        }
+        if watch.stalled(pending, FINISHED.load(Ordering::Relaxed), Instant::now()) {
+            tracing::warn!(pending, workers = WORKERS.load(Ordering::Relaxed),
+                "pipelines: no completions for 180s, leaving the render-phase wait with work pending");
+            AT_PHASES.store(false, Ordering::Relaxed);
+            sync_driver_compiler_priority(false);
+            return;
+        }
         std::thread::sleep(Duration::from_millis(50));
     }
     AT_PHASES.store(false, Ordering::Relaxed);
@@ -1473,13 +1506,22 @@ fn progress() {
         // What was finished when the batch began, and since when the queue is empty.
         let mut batch_from = FINISHED.load(Ordering::Relaxed);
         let mut empty_since: Option<Instant> = None;
+        let mut watch = CompileWatch::default();
         let mut shown: Option<(u64, u64)> = None;
         loop {
             std::thread::sleep(Duration::from_millis(250));
             let waiting = WAITING.load(Ordering::Relaxed);
-            let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
+            let finished = FINISHED.load(Ordering::Relaxed);
+            let made = finished.saturating_sub(batch_from);
             let of = made + waiting;
             let hold = HOLD.load(Ordering::Relaxed);
+            if hold && watch.stalled(waiting, finished, Instant::now()) {
+                tracing::warn!(waiting, finished, workers = WORKERS.load(Ordering::Relaxed),
+                    "pipelines: no completions for 180s, ending startup hold without discarding pending work");
+                HOLD.store(false, Ordering::Relaxed);
+                AVAILABLE.notify_all();
+                sync_driver_compiler_priority(false);
+            }
             if waiting == 0 {
                 let since = *empty_since.get_or_insert_with(Instant::now);
                 if hold && LISTED_QUEUED.load(Ordering::Relaxed) && since.elapsed() >= HOLD_EMPTY {
@@ -2338,6 +2380,20 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn compile_watch_times_out_only_continuous_inactivity() {
+        let mut watch = CompileWatch::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        assert!(!watch.stalled(2, 0, start));
+        assert!(!watch.stalled(5, 0, at(179)));
+        assert!(!watch.stalled(4, 1, at(180)));
+        assert!(!watch.stalled(4, 1, at(359)));
+        assert!(watch.stalled(4, 1, at(360)));
+        assert!(!watch.stalled(0, 5, at(361)));
+        assert!(!watch.stalled(1, 5, at(900)));
+    }
 
     #[test]
     fn selective_startup_keeps_blocking_dispatches_and_draw_history() {

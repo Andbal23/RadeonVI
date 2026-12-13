@@ -1773,8 +1773,12 @@ fn detile(
         d.misplaced = true;
         return d;
     }
-    // Each piece's footprint in the upload memory, from its start.
-    let mut parts = Vec::with_capacity(pieces.len());
+    // Loaded textures retain CPU pointers into their upload buffer. Streamed
+    // changes need those pointers only for CPU reads or kept-texture hashes.
+    // Every other eligible piece is detiled by compute instead; a piece whose
+    // GPU preparation declines (kill-switch, no pass, no scratch) stays here
+    // and is detiled by the CPU as before.
+    let mut cpu_parts = Vec::new();
     let mut total = 0u64;
     for &(level, slice) in &pieces {
         let Some(sub) = subresource(shape, hosted, level, slice) else {
@@ -1785,21 +1789,6 @@ fn detile(
             d.misplaced = true;
             continue;
         };
-        total = total.next_multiple_of(PLACEMENT);
-        f.Offset = total;
-        total += n;
-        parts.push((level, slice, sub, f, rows, row_bytes, n));
-    }
-    if parts.is_empty() {
-        return d;
-    }
-    // Loaded textures retain CPU pointers into their upload buffer. Streamed
-    // changes need those pointers only for CPU reads or kept-texture hashes.
-    // Every other eligible piece is detiled by compute instead; a piece whose
-    // GPU preparation declines (kill-switch, no pass, no scratch) stays here
-    // and is detiled by the CPU as before.
-    let mut cpu_parts = Vec::new();
-    for (level, slice, sub, f, rows, row_bytes, n) in parts {
         let source = (|| {
             if !gpu || cpu || hashes { return None; }
             let m = &layout.mips[(level - shift) as usize];
@@ -1819,39 +1808,45 @@ fn detile(
             add(count, u64::from(f.Footprint.RowPitch) * u64::from(rows) * u64::from(f.Footprint.Depth));
             d.gpu.push(Op::GpuUpload { into: hosted.clone(), subresource: sub, prepared });
         } else {
-            cpu_parts.push((level, slice, sub, f, rows, row_bytes, n));
+            // GPU pieces use their own scratch. Pack only the CPU copies.
+            total = total.next_multiple_of(PLACEMENT);
+            f.Offset = total;
+            total += n;
+            cpu_parts.push((level, slice, sub, f, rows, row_bytes));
         }
     }
     if cpu_parts.is_empty() {
         return d;
-    }
-    total = 0;
-    for p in &mut cpu_parts {
-        total = total.next_multiple_of(PLACEMENT);
-        p.3.Offset = total;
-        total += p.6;
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
     let mut copies = Vec::with_capacity(cpu_parts.len());
-    let slices: BTreeSet<u32> = cpu_parts.iter().map(|p| p.1).collect();
-    for slice in slices {
-        // (The title's slice in the layout as it is; the one slice of a
-        // relocated one.)
-        let (r, in_layout) = if whole { (layout.clone(), slice) } else { (relocated(layout, slice, offset, len, &pieces, shift), 0) };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> =
-            cpu_parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
-        if !crate::texture::detile_into(&r, bytes, data, &detile_parts) {
+    // Keep the original footprint offsets, but visit each slice once, in
+    // mip order. Reuse the part list across slices of an array or cubemap.
+    if slices > 1 {
+        cpu_parts.sort_unstable_by_key(|p| (p.1, p.0));
+    }
+    let mut detile_parts = Vec::new();
+    for these in cpu_parts.chunk_by(|a, b| a.1 == b.1) {
+        let slice = these[0].1;
+        let relocated_layout;
+        let (r, in_layout) = if whole {
+            (layout, slice)
+        } else {
+            relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+            (&relocated_layout, 0)
+        };
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|&(mip, _, _, footprint, rows, _)| {
+            crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
+        }));
+        if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
         }
-        for &&(level, slice, sub, f, rows, row_bytes, _) in &these {
+        for &(level, slice, sub, f, rows, row_bytes) in these {
             d.done.push((level, slice));
             if hashes {
                 // SAFETY: the upload memory holds the footprint, written by

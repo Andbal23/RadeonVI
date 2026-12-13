@@ -7,7 +7,8 @@ usage() {
     cat <<'EOF'
 Usage: scripts/run-linux.sh [options] [-- extra vodka.exe args]
 
-  --4k | --1440p      output resolution (default: tier-based, or LARP_RESOLUTION)
+  --resolution WxH    output size or auto, e.g. 3440x1440 or 5120x1440 (see scripts/lib/resolutions.txt)
+  --4k | --1440p      shortcuts for 3840x2160 or 2560x1440
   --hdr | --sdr       Wayland HDR10 on/off (default: on under Wayland)
   --hud               MangoHud overlay (F9 toggles it)
   --card-times        LARP_CARD_TIMES=1 (GPU zone timings)
@@ -52,8 +53,10 @@ log_file="/tmp/vodka_amd_play.log"
 extra_args=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --4k) res_mode="4k"; shift ;;
-        --1440p) res_mode="1440p"; shift ;;
+        --4k) res_mode="3840x2160"; shift ;;
+        --1440p) res_mode="2560x1440"; shift ;;
+        --resolution) res_mode="${2:?--resolution requires WxH}"; shift 2 ;;
+        --) shift; extra_args+=("$@"); break ;;
         --hdr) hdr_flag="1"; shift ;;
         --sdr) hdr_flag="0"; shift ;;
         --card-times) export LARP_CARD_TIMES=1; shift ;;
@@ -114,14 +117,30 @@ if [[ "$mode" == "check" ]]; then
     fi
 fi
 
+# Detect the same RADV driver the game will load.
+if [[ -n "${MESA_ICD:-}" && -f "$MESA_ICD" ]]; then
+    export VK_DRIVER_FILES="$MESA_ICD"
+fi
+
 # Detect hardware & apply tier defaults (${VAR:-tier} so explicit settings win)
 hw_detect
+if [[ "${res_mode,,}" == auto ]]; then
+    unset LARP_RESOLUTION
+    res_mode=""
+fi
 hw_apply_defaults
 
-if [[ "$res_mode" == "4k" ]]; then
-    export LARP_RESOLUTION="3840x2160"
-elif [[ "$res_mode" == "1440p" ]]; then
-    export LARP_RESOLUTION="2560x1440"
+# Tier defaults can be plain shell variables when the value came from linux.env.
+# Always export the final choice, including the handheld tier.
+LARP_RESOLUTION="${res_mode:-$LARP_RESOLUTION}"
+export LARP_RESOLUTION="${LARP_RESOLUTION,,}"
+if [[ ! "$LARP_RESOLUTION" =~ ^[0-9]+x[0-9]+$ ]] ||
+   ! grep -Fxq -- "$LARP_RESOLUTION" "$root/scripts/lib/resolutions.txt"; then
+    echo "error: unsupported resolution '$LARP_RESOLUTION'. Choose one of: $(xargs < "$root/scripts/lib/resolutions.txt")" >&2
+    exit 2
+fi
+if [[ "$mode" == "check" ]]; then
+    check_line ok "Output" "$LARP_RESOLUTION"
 fi
 
 # Locate vodka.exe (dist layout beside script, or cargo target)
@@ -233,10 +252,6 @@ fi
 # Do NOT set RADV_DEBUG=nosmemmitigation here: VODKA allocates VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT
 # reserved buffers (RT structures, positions pool, streamed geometry), so disabling RADV's null-PRT SMEM
 # mitigation causes unmapped sparse page reads to hang gfx_0.0.0 and trigger a GPU reset.
-if [[ -n "${MESA_ICD:-}" && -f "$MESA_ICD" ]]; then
-    export VK_DRIVER_FILES="$MESA_ICD"
-fi
-
 if [[ -z "${LSFG_PROCESS:-}" ]]; then
     export DISABLE_LSFG=1
 fi
@@ -335,7 +350,7 @@ elif [[ -n "${WAYLAND_DISPLAY:-}" && -f "$wayland_drv" ]]; then
 else
     want_hdr="0"
 fi
-display_desc="x11 (SDR)"
+display_desc="${WINE_GRAPHICS_DRIVER:-x11} (SDR)"
 if [[ "$HW_GAMESCOPE" == "1" ]]; then
     display_desc="gamescope"
     export LARP_HDR="${LARP_HDR:-0}"
@@ -444,6 +459,10 @@ export LARP_OPT_FEED_UNLOCKED="${LARP_OPT_FEED_UNLOCKED:-0}"
 export LARP_HEAP_GAP="${LARP_HEAP_GAP:-4096}"
 export LARP_ASYNC_COMPUTE="${LARP_ASYNC_COMPUTE:-1}"
 export LARP_AMD_GRAPHICS_REPLACE="${LARP_AMD_GRAPHICS_REPLACE:-1}"
+# Also handle simple assignments from linux.env without an export prefix.
+export LARP_PERF_OVERLAY="${LARP_PERF_OVERLAY:-0}"
+export LARP_OBJECT_DIRECT="${LARP_OBJECT_DIRECT:-0}"
+export LARP_ULTRAWIDE
 export LARP_MIP_BIAS="${LARP_MIP_BIAS:-off}"
 export LARP_WEATHER_FIX="${LARP_WEATHER_FIX:-1}"
 export LARP_NO_LIVE_QUADS="${LARP_NO_LIVE_QUADS:-0}"
@@ -517,23 +536,6 @@ dll_state() {
     else
         echo other
     fi
-}
-
-mesa_version() {
-    local v=""
-    if command -v vulkaninfo >/dev/null 2>&1; then
-        v="$(timeout 15 vulkaninfo --summary 2>/dev/null | awk -F'= ' '/driverName/ { d = $2 } /driverInfo/ && d ~ /radv/ { print $2; exit }' || true)"
-    fi
-    if [[ -z "$v" ]] && command -v pacman >/dev/null 2>&1; then
-        v="$(pacman -Q vulkan-radeon 2>/dev/null | awk '{ print "vulkan-radeon " $2 }' || true)"
-    fi
-    if [[ -z "$v" ]] && command -v dpkg-query >/dev/null 2>&1; then
-        v="$(dpkg-query -W -f='mesa-vulkan-drivers ${Version}' mesa-vulkan-drivers 2>/dev/null || true)"
-    fi
-    if [[ -z "$v" ]] && command -v rpm >/dev/null 2>&1; then
-        v="$(rpm -q --qf 'mesa-vulkan-drivers %{VERSION}' mesa-vulkan-drivers 2>/dev/null || true)"
-    fi
-    printf '%s\n' "${v:-unknown (install vulkan-tools for vulkaninfo)}"
 }
 
 if [[ "$mode" == "detect" ]]; then
@@ -618,7 +620,7 @@ if [[ "$mode" == "check" ]]; then
     else
         check_line warn "GPU" "no AMD card found in /sys/class/drm (VODKA Linux+AMD targets RADV)"
     fi
-    check_line info "Mesa" "$(mesa_version)${VK_DRIVER_FILES:+ (custom ICD $(tilde "$VK_DRIVER_FILES"))}"
+    check_line info "Mesa" "$HW_MESA_RAW${VK_DRIVER_FILES:+ (custom ICD $(tilde "$VK_DRIVER_FILES"))}"
     check_line info "kernel" "$(uname -r)"
     if [[ -c /dev/ntsync ]]; then
         if [[ -r /dev/ntsync && -w /dev/ntsync ]]; then

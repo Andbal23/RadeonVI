@@ -162,12 +162,14 @@ def parse_args() -> argparse.Namespace:
     res = p.add_mutually_exclusive_group()
     res.add_argument("--4k", dest="res", action="store_const", const="--4k")
     res.add_argument("--1440p", dest="res", action="store_const", const="--1440p")
+    sizes = Path(__file__).with_name("lib").joinpath("resolutions.txt").read_text().split()
+    res.add_argument("--resolution", dest="res", type=str.lower, choices=sizes, metavar="WxH")
     hdr = p.add_mutually_exclusive_group()
     hdr.add_argument("--hdr", dest="hdr", action="store_const", const="--hdr")
     hdr.add_argument("--sdr", dest="hdr", action="store_const", const="--sdr")
     p.add_argument("--profile", action="store_true", help="Enable LARP_CARD_TIMES=1 GPU breakdown")
     p.add_argument("--no-overlay", action="store_true", help="Hide the live on-screen FPS/1%%/0.1%% overlay")
-    p.add_argument("--capture-screenshots", action="store_true", help="Capture full-res 4K screenshots via LARP_CAPTURE during static & spin")
+    p.add_argument("--capture-screenshots", action="store_true", help="Capture full-resolution screenshots via LARP_CAPTURE during static & spin")
     p.add_argument(
         "--portwatch-evidence",
         action="store_true",
@@ -210,6 +212,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--fps-cap", type=int, default=60, help="Frame-rate cap (default: 60)")
     p.add_argument("--upscaler", default=None, choices=["off", "fsr", "xess", "dlss"])
     p.add_argument("--mode", default=None, choices=["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"])
+    p.add_argument("--fg-backend", choices=["fsr", "xess"], default="fsr")
     p.add_argument("--fg", default=None, choices=["off", "2x"], help="Frame generation override")
     p.add_argument("--spin-secs", type=int, default=20, help="Duration of 360° camera-spin phase")
     p.add_argument("--settle-secs", type=int, default=12, help="Duration of static baseline phase")
@@ -602,6 +605,9 @@ def parse_log_health(log_path: Path) -> dict:
     critical = len(critical_found)
     untrans = sum(1 for l in lines if "shader: does not translate" in l)
     quad_miss = sum(1 for l in lines if "quad mask variant: none" in l)
+    # A title or an older engine can fall back to a different size.
+    outputs = re.findall(r"swap chain: presenting to a window width=(\d+) height=(\d+)", text)
+    renders = re.findall(r"max_render=(\d+x\d+) max_upscale=", text)
     hdr_active = any("swap chain: HDR10" in l for l in lines)
     fg_active = any(pw.FG_ACTIVE_RE.search(l) for l in lines)
     rt_on = any("host ray tracing: on" in l for l in lines)
@@ -641,6 +647,8 @@ def parse_log_health(log_path: Path) -> dict:
         if vkd3d_version and radv_driver:
             break
     return {
+        "output_size": "x".join(outputs[-1]) if outputs else None,
+        "max_render": renders[-1] if renders else None,
         "critical_errors": critical,
         "critical_first": [pw.short_line(l) for l in critical_found[:3]],
         "untranslated_shaders": untrans,
@@ -794,7 +802,7 @@ def main() -> int:
     env["LARP_UPSCALER_SCALE"] = scale_for_mode(args.mode)
     env["LARP_FRAME_GENERATION"] = args.fg
     if args.fg != "off":
-        env.setdefault("LARP_FRAME_GENERATOR", "fsr")
+        env["LARP_FRAME_GENERATOR"] = args.fg_backend
     if not args.no_overlay:
         env.setdefault("LARP_PERF_OVERLAY", "1")
     if args.preset == "portwatch-rt":
@@ -807,7 +815,8 @@ def main() -> int:
         env["LARP_CAPTURE_FULLRES"] = "1"
         env["LARP_CAPTURE_ON_DEMAND"] = "1"
 
-    cmd = [str(run_sh), args.res, args.hdr, "--log", str(log_path)]
+    res_flags = [args.res] if args.res.startswith("--") else ["--resolution", args.res]
+    cmd = [str(run_sh), *res_flags, args.hdr, "--log", str(log_path)]
     if args.profile:
         cmd.append("--card-times")
 
@@ -1027,17 +1036,19 @@ def main() -> int:
     ended_at = int(time.time())
     run_id = f"lab-{ended_at}-{uuid.uuid4().hex[:6]}"
     saved_shots: list[str] = []
+    has_4k_evidence = False
     shot_dir = resolve_data_dir(root) / "screenshots" / run_id
     if cap_dir and cap_dir.exists():
         pngs = sorted(cap_dir.glob("frame-*.png"))
+        valid_pngs = []
+        dimensions = struct.pack(">II", 3840, 2160)
+        for path in pngs:
+            with path.open("rb") as fh:
+                header = fh.read(24)
+            if header[:8] == b"\x89PNG\r\n\x1a\n" and header[16:24] == dimensions:
+                valid_pngs.append(path)
+        has_4k_evidence = bool(valid_pngs)
         if args.portwatch_evidence:
-            valid_pngs = []
-            dimensions = struct.pack(">II", 3840, 2160)
-            for path in pngs:
-                with path.open("rb") as fh:
-                    header = fh.read(24)
-                if header[:8] == b"\x89PNG\r\n\x1a\n" and header[16:24] == dimensions:
-                    valid_pngs.append(path)
             pngs = valid_pngs
         if pngs:
             shot_dir.mkdir(parents=True, exist_ok=True)
@@ -1092,6 +1103,11 @@ def main() -> int:
     overall = merge_frames(summarize_phase(static_lines + spin_lines + roam_lines), frame_stats.get("overall"))
 
     health = parse_log_health(log_path)
+    requested = {"--4k": "3840x2160", "--1440p": "2560x1440"}.get(args.res, args.res)
+    actual = health["output_size"]
+    if actual and actual != requested:
+        print(f"warning: requested {requested}, swap chain used {actual}", file=sys.stderr)
+        has_4k_evidence = False
     hw = detect_hardware(root=root, log_health=health)
     git_meta = _detect_git_meta(root)
     meta = collect_meta(root, env, health, hw, git_meta)
@@ -1120,6 +1136,8 @@ def main() -> int:
     if args.portwatch_evidence:
         if not mango:
             problems.append(split.get("why") or "no in-world MangoHud frames")
+        if actual and actual != requested:
+            problems.append(f"unexpected swap chain size {actual}")
         if not saved_shots:
             problems.append("no 3840x2160 screenshots")
         if not health["hdr_active"]:
@@ -1167,6 +1185,7 @@ def main() -> int:
         "upscaler": args.upscaler,
         "mode": args.mode,
         "fg": args.fg,
+        "fg_backend": args.fg_backend,
         "fps_cap": args.fps_cap,
         "overlay": not args.no_overlay,
         "in_world": in_world,
@@ -1215,10 +1234,10 @@ def main() -> int:
             "meta": meta,
             "settings_summary": {
                 "console": "series-x",
-                "resolution": "4K (3840x2160)" if args.res == "--4k" else "1440p (2560x1440)",
+                "resolution": {"3840x2160": "4K (3840x2160)", "2560x1440": "1440p (2560x1440)"}.get(actual or requested, actual or requested),
                 "display": "HDR10" if health["hdr_active"] else "SDR",
                 "upscaler": f"{args.upscaler.upper()} {args.mode.title()}",
-                "frame_gen": "FSR 3.1.6 (2x)" if args.fg != "off" else "Off",
+                "frame_gen": f"{args.fg_backend.upper()} ({args.fg})" if args.fg != "off" else "Off",
                 "ray_tracing": "HW-RT" if health["rt_on"] else "Off",
             },
             "performance": {
@@ -1250,7 +1269,7 @@ def main() -> int:
             "portwatch": portwatch,
             "attachments": {
                 "screenshots": saved_shots,
-                "has_4k_evidence": len(saved_shots) > 0,
+                "has_4k_evidence": has_4k_evidence,
             },
             "log_path": str(lab_log),
         }

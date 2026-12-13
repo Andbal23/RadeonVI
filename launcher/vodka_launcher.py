@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Native Linux GTK4 + Libadwaita desktop launcher for VODKA Linux + AMD (RDNA 2/3).
-Includes Play & Status, Graphics & Tuning, PortWatch Lab (Lab Runs, PortWatch
+Includes Play, Log, Graphics, PortWatch Lab (Lab Runs, PortWatch
 evidence sessions, Sanitized Zip with the Lab's frame-time log, Markdown Export,
-Endpoint Upload), and Paths & Build tabs.
+Endpoint Upload), and Setup tabs.
 
 The PortWatch Lab is https://portwatch-vi.xyz/lab/ (reports are filed by hand
 at /lab/#report). playability.minixs.dev is a separate MiniXS-only site.
@@ -16,7 +16,9 @@ import getpass
 import json
 import os
 import re
+import shlex
 import shutil
+import threading
 import signal
 import socket
 import subprocess
@@ -38,8 +40,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 import portwatch_log  # noqa: E402
 LINUX_ENV_PATH = REPO_ROOT / "linux.env"
-DEFAULT_DATA_DIR = Path.home() / ".local" / "share" / "vodka-linux-amd" / "data"
-DEFAULT_CACHE_DIR = Path.home() / ".cache" / "vodka-linux-amd"
+USER_ENV_PATH = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "vodka-linux-amd/linux.env"
+RESOLUTIONS = (REPO_ROOT / "scripts/lib/resolutions.txt").read_text().split()
+DEFAULT_DATA_DIR = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "vodka-linux-amd/data"
+DEFAULT_CACHE_DIR = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "vodka-linux-amd"
 DEFAULT_LOG_PATH = Path("/tmp/vodka_amd_play.log")
 # The PortWatch Lab, where testers nominate builds and file reports. Not
 # playability.minixs.dev: that site only takes official signed MiniXS releases.
@@ -288,10 +292,16 @@ def parse_env_file(path: Path) -> dict[str, str]:
         k, v = line.split("=", 1)
         k = k.strip()
         v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
-            v = v[1:-1]
-        values[k] = v
+        try:
+            parts = shlex.split(v, comments=True)
+        except ValueError:
+            continue
+        values[k] = parts[0] if parts else ""
     return values
+
+
+def effective_env() -> dict[str, str]:
+    return parse_env_file(USER_ENV_PATH) | parse_env_file(LINUX_ENV_PATH)
 
 
 def save_env_file(path: Path, updates: dict[str, str]) -> None:
@@ -307,15 +317,14 @@ def save_env_file(path: Path, updates: dict[str, str]) -> None:
             cand = stripped[7:].strip() if stripped.startswith("export ") else stripped
             key = cand.split("=", 1)[0].strip()
         if key and key in updates:
-            val = updates[key].replace('"', '\\"')
-            out.append(f'{key}="{val}"')
+            prefix = "export " if stripped.startswith("export ") else ""
+            out.append(f"{prefix}{key}={shlex.quote(updates[key])}")
             seen.add(key)
         else:
             out.append(raw)
     for k, v in updates.items():
         if k not in seen:
-            val = v.replace('"', '\\"')
-            out.append(f'{k}="{val}"')
+            out.append(f"{k}={shlex.quote(v)}")
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
@@ -352,70 +361,42 @@ def save_settings_ini(path: Path, updates: dict[str, str]) -> None:
     path.write_text("\n".join(out) + "\n", encoding="utf-8")
 
 
-def detect_hardware_summary() -> str:
-    detect_info: dict[str, str] = {}
-    run_sh = REPO_ROOT / "scripts" / "run-linux.sh"
-    if run_sh.is_file():
-        try:
-            proc = subprocess.run(
-                ["bash", str(run_sh), "--detect"],
-                cwd=REPO_ROOT,
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if proc.returncode == 0:
-                for line in proc.stdout.splitlines():
-                    if line.startswith("tier="):
-                        for tok in line.split():
-                            if "=" in tok:
-                                k, v = tok.split("=", 1)
-                                detect_info[k] = v
-                        break
-        except Exception:
-            pass
+FSR_SCALES = {"native": 1.0, "ultra quality": 0.77, "quality": 2 / 3,
+              "balanced": 0.58, "performance": 0.5, "ultra performance": 1 / 3}
 
-    vram_mb = detect_info.get("vram_mb")
-    if not vram_mb:
-        for p in sorted(Path("/sys/class/drm").glob("card*/device/mem_info_vram_total")):
-            try:
-                b = int(p.read_text().strip())
-                if b > 0:
-                    vram_mb = str(b // (1024 * 1024))
-                    break
-            except Exception:
-                pass
-    wayland = os.environ.get("WAYLAND_DISPLAY") or "none (X11)"
-    vodka_built = (REPO_ROOT / "target" / "x86_64-pc-windows-msvc" / "release" / "vodka.exe").exists() or (
-        REPO_ROOT / "vodka.exe"
-    ).exists()
-    gov = "unknown"
-    gov_path = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
-    if gov_path.is_file():
-        try:
-            gov = gov_path.read_text(encoding="utf-8").strip()
-        except OSError:
-            pass
-    gov_note = f"{gov} (warn: add user to 'gamemode' group)" if gov == "powersave" else gov
-    tier_str = (
-        f"Tier {detect_info['tier'].upper()} ({detect_info.get('gen', '?')})  •  "
-        if "tier" in detect_info
-        else ""
-    )
-    fsr_str = (
-        f"FSR4: {detect_info.get('fsr4', 'auto')}  •  "
-        if "fsr4" in detect_info
-        else ""
-    )
-    return (
-        f"{tier_str}VRAM: {vram_mb} MiB  •  {fsr_str}Display: Wayland ({wayland})  •  "
-        f"CPU Gov: {gov_note}  •  vodka.exe: {'Ready' if vodka_built else 'Not built'}"
-    )
+
+def fsr_render_size(output: str, mode: str) -> str:
+    # Matches scaled_size in crates/larp-gpu/src/dlss.rs for the FSR backend.
+    scale = FSR_SCALES[mode]
+    sides = (min(int(n * scale / 16 + 0.5), n // 16) * 16 for n in map(int, output.split("x")))
+    return " × ".join(map(str, sides))
+
+
+def display_label(size: str) -> str:
+    w, h = map(int, size.split("x"))
+    aspect = "32:9" if w * 9 == h * 32 else "Ultrawide" if w * 9 > h * 16 else "16:10" if w * 10 == h * 16 else "16:9"
+    return f"{w} × {h}   ·   {aspect}"
+
+
+def preflight() -> tuple[dict[str, str], bool, str]:
+    run = str(REPO_ROOT / "scripts/run-linux.sh")
+    hw = {}
+    try:
+        for mode in ("--detect", "--check"):
+            args = [run, mode]
+            if mode == "--detect":
+                args.extend(["--resolution", "auto"])
+            result = subprocess.run(args, cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+            if mode == "--detect" and not result.returncode:
+                hw = dict(tok.split("=", 1) for tok in result.stdout.split() if "=" in tok)
+        return hw, result.returncode == 0, (result.stdout + result.stderr).strip()
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return hw, False, str(exc)
 
 
 class VodkaLauncherWindow(Adw.ApplicationWindow):
     def __init__(self, app: Adw.Application):
-        super().__init__(application=app, title="VODKA Linux + AMD", default_width=1020, default_height=740)
+        super().__init__(application=app, title="RadeonVI", default_width=920, default_height=760)
         self.proc: subprocess.Popen | None = None
         self.log_pos = 0
         self.active_log = DEFAULT_LOG_PATH
@@ -440,6 +421,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self._build_paths_page()
         self._load_configs()
         self._refresh_lab_runs()
+        self._refresh_checks()
 
         GLib.timeout_add(400, self._poll_process_and_log)
 
@@ -447,8 +429,8 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self.toast_overlay.add_toast(Adw.Toast.new(msg))
 
     def _data_dir(self) -> Path:
-        env = parse_env_file(LINUX_ENV_PATH)
-        raw = env.get("LARP_DATA_LINUX", str(DEFAULT_DATA_DIR))
+        env = effective_env()
+        raw = env.get("LARP_DATA_LINUX") or str(DEFAULT_DATA_DIR)
         return Path(os.path.expandvars(os.path.expanduser(raw)))
 
     def _settings_ini_path(self) -> Path:
@@ -458,51 +440,126 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         return self._data_dir() / "lab_runs.json"
 
     def _build_play_page(self) -> None:
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-        box.set_margin_top(16)
-        box.set_margin_bottom(16)
-        box.set_margin_start(16)
-        box.set_margin_end(16)
+        page = Adw.PreferencesPage()
+        launch = Adw.PreferencesGroup()
+        top = Gtk.Box(spacing=12)
+        name = Gtk.Label(label="RadeonVI", xalign=0, hexpand=True, css_classes=["title-1"])
+        top.append(name)
+        self.stop_btn = Gtk.Button(label="Stop", sensitive=False)
+        self.stop_btn.connect("clicked", self._on_launch_action, ["__stop__"])
+        top.append(self.stop_btn)
+        self.play_btn = Gtk.Button(label="Play", width_request=140, css_classes=["suggested-action", "pill"])
+        self.play_btn.connect("clicked", self._on_launch_action, [])
+        top.append(self.play_btn)
+        launch.add(top)
+        page.add(launch)
 
-        self.hw_banner = Adw.Banner(title=detect_hardware_summary(), revealed=True)
-        box.append(self.hw_banner)
+        output = Adw.PreferencesGroup(title="Display")
+        self.saved_picture = {}
+        self.res_opts = [""] + RESOLUTIONS
+        self.res_row = self._make_combo_row("Resolution", "Wide modes adjust the camera, HUD and map.",
+                                             ["Automatic"] + [display_label(r) for r in RESOLUTIONS])
+        self.res_row.connect("notify::selected", lambda *_: self._picture_summary(self.saved_picture))
+        self.hdr_switch = Adw.SwitchRow(title="HDR10", subtitle="Requires a Wayland HDR display.")
+        save = Gtk.Button(label="Save display")
+        save.connect("clicked", self._save_display)
+        output.set_header_suffix(save)
+        output.add(self.res_row)
+        output.add(self.hdr_switch)
+        self.picture = Adw.ActionRow(title="Graphics", activatable=True)
+        self.picture.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+        self.picture.connect("activated", lambda *_: self.stack.set_visible_child_name("graphics"))
+        output.add(self.picture)
+        page.add(output)
 
-        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        for label, args, css in [
-            ("Play 4K HDR10", ["--4k", "--hdr"], "suggested-action"),
-            ("Play 4K SDR", ["--4k", "--sdr"], None),
-            ("Play 1440p HDR10", ["--1440p", "--hdr"], None),
-            ("360° Auto-Bench", ["__bench__"], None),
-            ("Stop Game", ["__stop__"], "destructive-action"),
+        system = Adw.PreferencesGroup(title="System")
+        self.recheck = Gtk.Button(icon_name="view-refresh-symbolic", tooltip_text="Check again")
+        self.recheck.connect("clicked", lambda *_: self._refresh_checks())
+        system.set_header_suffix(self.recheck)
+        self.status = Adw.ExpanderRow(title="Checking your system…")
+        self.details = Gtk.Label(xalign=0, selectable=True, wrap=True, css_classes=["monospace", "caption"])
+        self.status.add_row(self.details)
+        system.add(self.status)
+        page.add(system)
+
+        tools = Adw.PreferencesGroup(title="Session")
+        actions = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, max_children_per_line=3)
+        for label, fn in [
+            ("Benchmark", lambda b: self._on_launch_action(b, ["__bench__"])),
+            ("Open saves", self._on_open_saves),
+            ("Back up saves", self._on_backup_saves),
         ]:
-            b = Gtk.Button(label=label)
-            if css:
-                b.add_css_class(css)
-            b.connect("clicked", self._on_launch_action, args)
-            btn_row.append(b)
-        box.append(btn_row)
+            button = Gtk.Button(label=label)
+            button.connect("clicked", fn)
+            actions.append(button)
+        tools.add(actions)
+        page.add(tools)
+        self.stack.add_titled_with_icon(page, "play", "Play", "media-playback-start-symbolic")
 
-        util_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        for label, cb in [
-            ("Verify Log Health", self._on_verify_log),
-            ("Open Saves Folder", self._on_open_saves),
-            ("Backup Saves", self._on_backup_saves),
-            ("Clear Log View", self._on_clear_log),
-        ]:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=12, margin_bottom=12,
+                      margin_start=12, margin_end=12)
+        util = Gtk.Box(spacing=8)
+        for label, cb in [("Check log", self._on_verify_log), ("Clear view", self._on_clear_log)]:
             b = Gtk.Button(label=label)
             b.connect("clicked", cb)
-            util_row.append(b)
-        box.append(util_row)
-
+            util.append(b)
+        box.append(util)
         self.log_buffer = Gtk.TextBuffer()
-        self.log_view = Gtk.TextView(buffer=self.log_buffer, editable=False, monospace=True, wrap_mode=Gtk.WrapMode.WORD_CHAR)
-        scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
-        scroll.set_child(self.log_view)
-        frame = Gtk.Frame()
-        frame.set_child(scroll)
-        box.append(frame)
+        self.log_view = Gtk.TextView(buffer=self.log_buffer, editable=False, monospace=True,
+                                     wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        box.append(Gtk.ScrolledWindow(vexpand=True, hexpand=True, child=self.log_view))
+        self.stack.add_titled_with_icon(box, "log", "Log", "utilities-terminal-symbolic")
 
-        self.stack.add_titled_with_icon(box, "play", "Play & Status", "media-playback-start-symbolic")
+    def _refresh_checks(self) -> None:
+        if not self.recheck.get_sensitive():
+            return
+        self.recheck.set_sensitive(False)
+        def run():
+            GLib.idle_add(self._show_checks, *preflight())
+        threading.Thread(target=run, daemon=True).start()
+
+    def _show_checks(self, hw, ok, report):
+        self.recheck.set_sensitive(True)
+        self.hw = hw
+        self.status.set_title("Ready to play" if ok else "Check setup")
+        self.details.set_text(report)
+        info = [hw.get("gen", "").upper()]
+        if hw.get("vram_mb", "").isdigit():
+            info.append(f"{int(hw['vram_mb']) / 1024:.1f} GiB VRAM")
+        if hw.get("mesa"):
+            info.append("Mesa " + hw["mesa"])
+        self._picture_summary(self.saved_picture)
+        self.direct_switch.set_sensitive(hw.get("rebar") == "1" or self.direct_switch.get_active())
+        self.status.set_subtitle("  ·  ".join(filter(None, info)) or "Expand for details")
+        self.status.set_expanded(not ok)
+        return False
+
+    def _display_values(self):
+        return {
+            "LARP_RESOLUTION": self._get_combo_value(self.res_row, self.res_opts),
+            "LARP_HDR": "1" if self.hdr_switch.get_active() else "0",
+        }
+
+    def _save_display(self, _btn):
+        save_env_file(LINUX_ENV_PATH, self._display_values())
+        self._refresh_checks()
+        self.toast("Display settings saved")
+
+    def _picture_summary(self, ini):
+        self.saved_picture = ini
+        size = self._display_values()["LARP_RESOLUTION"] or getattr(self, "hw", {}).get("res")
+        upscaler, mode = ini.get("upscaler", "fsr"), ini.get("upscaler_mode", "quality")
+        values = ["Upscaling off" if upscaler == "off" else f"{upscaler.upper()} {mode.title()}"]
+        if size in RESOLUTIONS:
+            render = fsr_render_size(size, mode) + " → " if upscaler == "fsr" and mode in FSR_SCALES else ""
+            self.res_row.set_subtitle(render + size.replace("x", " × "))
+        else:
+            self.res_row.set_subtitle("Wide modes adjust the camera, HUD and map.")
+        if ini.get("frame_rate"):
+            values.append(ini["frame_rate"] + " FPS")
+        if ini.get("frame_generation", "off") != "off":
+            values.append(ini["frame_generation"] + " frame generation")
+        self.picture.set_subtitle("  ·  ".join(values))
 
     def _make_combo_row(self, title: str, subtitle: str, options: list[str]) -> Adw.ComboRow:
         row = Adw.ComboRow(title=title, subtitle=subtitle)
@@ -526,16 +583,25 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         box.set_margin_bottom(16)
         clamp.set_child(box)
 
+        profiles = Adw.PreferencesGroup(title="FSR presets", description="Adjusts render scale, sharpening and texture detail. Save to apply.")
+        buttons = Gtk.Box(homogeneous=True, spacing=8)
+        for mode in ("quality", "balanced", "performance"):
+            button = Gtk.Button(label=mode.title())
+            button.connect("clicked", self._apply_fsr, mode)
+            buttons.append(button)
+        profiles.add(buttons)
+        box.append(profiles)
+
         ini_group = Adw.PreferencesGroup(title="In-Game Settings (settings.ini)", description="Synced with the in-game F10 menu")
         self.fps_opts = ["30", "40", "60", "20"]
-        self.fps_row = self._make_combo_row("Frame-rate cap", "Target game clock & frame interval", self.fps_opts)
+        self.fps_row = self._make_combo_row("Frame-rate cap", "Target game clock and frame interval", self.fps_opts)
         self.upscaler_opts = ["fsr", "xess", "off"]
         self.upscaler_row = self._make_combo_row("Upscaler", "AMD FSR (3.1 / 4) or Intel XeSS", self.upscaler_opts)
         self.fsr4_opts = ["auto", "off", "int8", "int8_lite", "int8_rdna2", "fp8"]
         self.fsr4_row = self._make_combo_row("FSR Version (LARP_FSR4)", "Auto-selects per GPU tier or forces FSR 3.1 / 4 mode", self.fsr4_opts)
-        self.mode_opts = ["native", "ultra quality", "quality", "balanced", "performance", "ultra performance"]
+        self.mode_opts = list(FSR_SCALES)
         self.mode_row = self._make_combo_row("Upscaler mode", "Internal render scale ratio", self.mode_opts)
-        self.sharp_opts = ["off", "0.2", "0.4", "0.5", "0.6", "0.7", "0.8", "1"]
+        self.sharp_opts = ["off"] + [f"0.{i}" for i in range(1, 10)] + ["1"]
         self.sharp_row = self._make_combo_row("Sharpening", "RCAS / CAS sharpening strength", self.sharp_opts)
         self.fg_opts = ["off", "2x"]
         self.fg_row = self._make_combo_row("Frame Generation", "Double displayed frames (2x)", self.fg_opts)
@@ -547,12 +613,13 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         box.append(ini_group)
 
         amd_group = Adw.PreferencesGroup(title="Linux + AMD Tuning (linux.env)")
-        self.hdr_switch = Adw.SwitchRow(title="Native Wayland HDR10", subtitle="Uses winewayland.drv + VkLayer_GE_hdr_colorspace")
         self.paper_white_row = Adw.SpinRow.new_with_range(80, 500, 10)
         self.paper_white_row.set_title("HDR Paper White (nits)")
         self.overlay_switch = Adw.SwitchRow(title="Show Live FPS / 1% / 0.1% Overlay", subtitle="Displays VODKA performance panel at startup (F9 toggles in-game)")
         self.mip_opts = ["off", "auto-soft", "auto"]
         self.mip_row = self._make_combo_row("Mip LOD Bias", "Negative LOD bias compensation for upscalers", self.mip_opts)
+        self.direct_switch = Adw.SwitchRow(title="Direct buffer writes (experimental)", sensitive=False,
+                                           subtitle="Requires Resizable BAR. Busy buffers still use queued copies.")
         self.async_switch = Adw.SwitchRow(title="Async Compute", subtitle="Offload compute passes onto dedicated compute queue")
         self.rt_opts = ["all", "top", "off"]
         self.rt_row = self._make_combo_row("RT Fast Trace", "Ray-query fast trace mode", self.rt_opts)
@@ -560,11 +627,11 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self.reaper_switch = Adw.SwitchRow(title="Async D3D12 Resource Reaper", subtitle="Offload resource release during camera turns")
 
         for r in (
-            self.hdr_switch,
             self.paper_white_row,
             self.overlay_switch,
             self.mip_row,
             self.async_switch,
+            self.direct_switch,
             self.rt_row,
             self.weather_switch,
             self.reaper_switch,
@@ -577,7 +644,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         save_btn.connect("clicked", self._on_save_graphics)
         box.append(save_btn)
 
-        self.stack.add_titled_with_icon(scroll, "graphics", "Graphics & Tuning", "applications-graphics-symbolic")
+        self.stack.add_titled_with_icon(scroll, "graphics", "Graphics", "applications-graphics-symbolic")
 
     def _build_labs_page(self) -> None:
         scroll = Gtk.ScrolledWindow(vexpand=True)
@@ -595,15 +662,15 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         )
         box.append(info_banner)
 
-        runner_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        runner_row = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=2)
         for label, preset_args, css in [
-            ("Run PortWatch Lab RT (4K FSR Quality, Live HUD)", ["--preset", "portwatch-rt", "--hdr"], "suggested-action"),
+            ("4K RT · FSR Quality", ["--preset", "portwatch-rt", "--hdr"], "suggested-action"),
             (
-                "Record PortWatch Evidence (5 min in-world)",
+                "Record evidence · 5 min",
                 ["--preset", "portwatch-rt", "--portwatch-evidence", "--evidence-minutes", "5"],
                 None,
             ),
-            ("Run 4K HDR10 Balanced + FG 2x (Live HUD)", ["--preset", "4k-hdr-fg", "--4k", "--hdr", "--fg", "2x"], None),
+            ("4K HDR · Balanced + FG", ["--preset", "4k-hdr-fg", "--4k", "--hdr", "--fg", "2x"], None),
         ]:
             b = Gtk.Button(label=label)
             if css:
@@ -623,7 +690,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         box.append(self.labs_list_group)
 
         export_group = Adw.PreferencesGroup(
-            title="Export & PortWatch Submission",
+            title="Export and PortWatch Submission",
             description="PortWatch Lab reports are filed by hand at portwatch-vi.xyz/lab (#report): attach portwatch-frames.csv "
             "from the exported bundle as the frame-time log and post a 4K screenshot in the Lab's #evidence channel. "
             "playability.minixs.dev is a separate site that only takes official signed MiniXS releases.",
@@ -632,10 +699,10 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         export_group.add(self.labs_url_row)
         box.append(export_group)
 
-        act_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        act_row = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3)
         for label, cb, css in [
-            ("Export Sanitized Lab Bundle (.zip)", self._on_export_lab_zip, "suggested-action"),
-            ("Copy PortWatch Markdown", self._on_copy_lab_md, None),
+            ("Export ZIP", self._on_export_lab_zip, "suggested-action"),
+            ("Copy Markdown", self._on_copy_lab_md, None),
             ("Upload Selected Run", self._on_upload_lab_run, None),
             ("Open PortWatch Lab", self._on_open_portal, None),
             ("Open PortWatch VI", self._on_open_portwatch_vi, None),
@@ -667,9 +734,13 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             ("VKD3D_DLL_DIR", "Custom vkd3d-proton build (optional; default: Proton's own vkd3d-proton)"),
             ("VODKA_RUNTIME_DIR", "Runtime DLLs Folder (fsr/xess/SDL3.dll)"),
             ("LARP_DATA_LINUX", "Runtime Data / Saves Folder"),
-            ("LARP_CACHE_LINUX", "Shader & Pipeline Cache Folder"),
+            ("LARP_CACHE_LINUX", "Shader and Pipeline Cache Folder"),
         ]:
             row = Adw.EntryRow(title=title)
+            browse = Gtk.Button(icon_name="folder-open-symbolic", tooltip_text="Browse",
+                                valign=Gtk.Align.CENTER, css_classes=["flat"])
+            browse.connect("clicked", self._browse_path, row, key == "MESA_ICD")
+            row.add_suffix(browse)
             group.add(row)
             self.path_entries[key] = row
         box.append(group)
@@ -686,7 +757,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             row.append(b)
         box.append(row)
 
-        self.stack.add_titled_with_icon(scroll, "paths", "Paths & Build", "applications-system-symbolic")
+        self.stack.add_titled_with_icon(scroll, "paths", "Setup", "applications-system-symbolic")
 
     def _load_configs(self) -> None:
         ini = parse_settings_ini(self._settings_ini_path())
@@ -697,12 +768,15 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self._set_combo_value(self.fg_row, self.fg_opts, ini.get("frame_generation", "off"))
         self._set_combo_value(self.fg_backend_row, self.fg_backend_opts, ini.get("frame_generator", "fsr"))
 
-        env = parse_env_file(LINUX_ENV_PATH)
+        env = effective_env()
         self._set_combo_value(self.fsr4_row, self.fsr4_opts, env.get("LARP_FSR4", "auto"))
-        self.hdr_switch.set_active(env.get("LARP_HDR", "1") != "0")
+        self._set_combo_value(self.res_row, self.res_opts, env.get("LARP_RESOLUTION", "").lower())
+        self.hdr_switch.set_active(env.get("LARP_HDR", "1" if os.environ.get("WAYLAND_DISPLAY") else "0") == "1")
+        self._picture_summary(ini)
         self.paper_white_row.set_value(float(env.get("LARP_HDR_PAPER_WHITE", "150")))
-        self.overlay_switch.set_active(env.get("LARP_PERF_OVERLAY", "1") != "0")
+        self.overlay_switch.set_active(env.get("LARP_PERF_OVERLAY", "0") not in ("0", "off"))
         self._set_combo_value(self.mip_row, self.mip_opts, env.get("LARP_MIP_BIAS", "off"))
+        self.direct_switch.set_active(env.get("LARP_OBJECT_DIRECT") == "1")
         self.async_switch.set_active(env.get("LARP_ASYNC_COMPUTE", "1") != "0")
         self._set_combo_value(self.rt_row, self.rt_opts, env.get("LARP_RT_FAST_TRACE", "all"))
         self.weather_switch.set_active(env.get("LARP_WEATHER_FIX", "1") != "0")
@@ -778,8 +852,8 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self.active_log.write_text("", encoding="utf-8")
         cmd = [sys.executable, str(REPO_ROOT / "scripts" / "auto-bench.py"), *preset_args, "--log", str(self.active_log)]
         self.proc = subprocess.Popen(cmd, start_new_session=True)
-        self.stack.set_visible_child_name("play")
-        self.toast("Started automated PortWatch Lab run (live HUD ON)")
+        self.stack.set_visible_child_name("log")
+        self.toast("Starting benchmark…")
 
     def _on_export_lab_zip(self, _btn: Gtk.Button) -> None:
         run = self._selected_run()
@@ -830,8 +904,10 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
     def _append_log(self, text: str) -> None:
         end = self.log_buffer.get_end_iter()
         self.log_buffer.insert(end, text)
-        mark = self.log_buffer.create_mark(None, self.log_buffer.get_end_iter(), False)
-        self.log_view.scroll_to_mark(mark, 0.0, False, 0.0, 0.0)
+        count = self.log_buffer.get_line_count()
+        if count > 3000:
+            self.log_buffer.delete(self.log_buffer.get_start_iter(), self.log_buffer.get_iter_at_line(count - 3000)[1])
+        self.log_view.scroll_to_iter(self.log_buffer.get_end_iter(), 0.0, False, 0.0, 0.0)
 
     def _on_launch_action(self, _btn: Gtk.Button, args: list[str]) -> None:
         if args == ["__stop__"]:
@@ -846,15 +922,26 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             return
         self.log_buffer.set_text("")
         self.log_pos = 0
+        display = self._display_values()
+        size = display["LARP_RESOLUTION"]
+        flags = ["--hdr" if display["LARP_HDR"] == "1" else "--sdr"]
         if args == ["__bench__"]:
-            self.active_log = Path("/tmp/vodka_autobench.log")
-            cmd = [sys.executable, str(REPO_ROOT / "scripts" / "auto-bench.py"), "--4k", "--hdr", "--log", str(self.active_log)]
-        else:
-            self.active_log = DEFAULT_LOG_PATH
-            cmd = [str(REPO_ROOT / "scripts" / "run-linux.sh"), *args, "--log", str(self.active_log)]
+            size = size or getattr(self, "hw", {}).get("res")
+            if not size:
+                self.toast("Choose a resolution or wait for system detection")
+                return
+            ini = parse_settings_ini(self._settings_ini_path())
+            self._on_run_lab_preset(_btn, ["--resolution", size, *flags, "--mode", ini.get("upscaler_mode", "quality"),
+                                          "--upscaler", ini.get("upscaler", "fsr"), "--fg", ini.get("frame_generation", "off"),
+                                          "--fg-backend", ini.get("frame_generator", "fsr"),
+                                          "--fps-cap", ini.get("frame_rate", "60")])
+            return
+        flags.extend(["--resolution", size or "auto"])
+        self.active_log = DEFAULT_LOG_PATH
+        cmd = [str(REPO_ROOT / "scripts/run-linux.sh"), *flags, "--log", str(self.active_log)]
         self.active_log.write_text("", encoding="utf-8")
         self.proc = subprocess.Popen(cmd, start_new_session=True)
-        self.toast(f"Launched: {' '.join(args)}")
+        self.toast("Starting game…")
 
     def _on_verify_log(self, _btn: Gtk.Button) -> None:
         res = subprocess.run([str(REPO_ROOT / "scripts" / "verify-log.sh"), str(self.active_log)], capture_output=True, text=True)
@@ -878,7 +965,17 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
     def _on_clear_log(self, _btn: Gtk.Button) -> None:
         self.log_buffer.set_text("")
 
+    def _apply_fsr(self, _btn, mode):
+        self._set_combo_value(self.upscaler_row, self.upscaler_opts, "fsr")
+        self._set_combo_value(self.mode_row, self.mode_opts, mode)
+        self._set_combo_value(self.sharp_row, self.sharp_opts, "0.2")
+        self._set_combo_value(self.mip_row, self.mip_opts, "auto-soft" if mode == "quality" else "off")
+        self.toast(f"FSR {mode.title()} selected. Save to apply.")
+
     def _on_save_graphics(self, _btn: Gtk.Button) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.toast("Stop the current session before saving graphics")
+            return
         save_settings_ini(
             self._settings_ini_path(),
             {
@@ -894,22 +991,41 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
             LINUX_ENV_PATH,
             {
                 "LARP_FSR4": self._get_combo_value(self.fsr4_row, self.fsr4_opts),
-                "LARP_HDR": "1" if self.hdr_switch.get_active() else "0",
                 "LARP_HDR_PAPER_WHITE": str(int(self.paper_white_row.get_value())),
                 "LARP_PERF_OVERLAY": "1" if self.overlay_switch.get_active() else "0",
                 "LARP_MIP_BIAS": self._get_combo_value(self.mip_row, self.mip_opts),
+                "LARP_OBJECT_DIRECT": "1" if self.direct_switch.get_active() else "0",
                 "LARP_ASYNC_COMPUTE": "1" if self.async_switch.get_active() else "0",
                 "LARP_RT_FAST_TRACE": self._get_combo_value(self.rt_row, self.rt_opts),
                 "LARP_WEATHER_FIX": "1" if self.weather_switch.get_active() else "0",
                 "LARP_OPT_RELEASE_HELD": "1" if self.reaper_switch.get_active() else "0",
             },
         )
-        self.toast("Saved graphics & Linux+AMD tuning")
+        self._picture_summary(parse_settings_ini(self._settings_ini_path()))
+        self.toast("Graphics saved")
+
+    def _browse_path(self, _btn, row, is_file):
+        action = Gtk.FileChooserAction.OPEN if is_file else Gtk.FileChooserAction.SELECT_FOLDER
+        chooser = Gtk.FileChooserNative.new(row.get_title(), self, action, "Select", "Cancel")
+
+        def selected(dialog, response):
+            if response == Gtk.ResponseType.ACCEPT and (file := dialog.get_file()):
+                if file.get_path():
+                    row.set_text(file.get_path())
+            dialog.destroy()
+
+        chooser.connect("response", selected)
+        chooser.show()
 
     def _on_save_paths(self, _btn: Gtk.Button) -> None:
-        updates = {k: row.get_text().strip() for k, row in self.path_entries.items() if row.get_text().strip()}
+        current = effective_env()
+        updates = {k: row.get_text().strip() for k, row in self.path_entries.items()
+                   if row.get_text().strip() != current.get(k, "")}
         save_env_file(LINUX_ENV_PATH, updates)
-        self.toast("Saved linux.env paths")
+        self._load_configs()
+        self._refresh_checks()
+        self._refresh_lab_runs()
+        self.toast("Paths saved")
 
     def _on_build_engine(self, _btn: Gtk.Button) -> None:
         if self.proc and self.proc.poll() is None:
@@ -919,12 +1035,10 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         self.active_log.write_text("", encoding="utf-8")
         self.log_pos = 0
         self.log_buffer.set_text("")
-        self.proc = subprocess.Popen(
-            f"{REPO_ROOT / 'scripts' / 'build-linux.sh'} > {self.active_log} 2>&1",
-            shell=True,
-            start_new_session=True,
-        )
-        self.stack.set_visible_child_name("play")
+        with self.active_log.open("w") as log:
+            self.proc = subprocess.Popen([str(REPO_ROOT / "scripts/build-linux.sh")],
+                                         stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        self.stack.set_visible_child_name("log")
         self.toast("Building vodka.exe & DXIL shaders...")
 
     def _on_install_desktop(self, _btn: Gtk.Button) -> None:
@@ -945,9 +1059,12 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         if self.proc and self.proc.poll() is not None:
             rc = self.proc.returncode
             self.proc = None
-            self.hw_banner.set_title(detect_hardware_summary())
+            self._refresh_checks()
             self._refresh_lab_runs()
+            self._picture_summary(parse_settings_ini(self._settings_ini_path()))
             self.toast(f"Process exited (code {rc})")
+        self.play_btn.set_sensitive(self.proc is None)
+        self.stop_btn.set_sensitive(self.proc is not None)
         return True
 
 

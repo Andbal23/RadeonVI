@@ -9,7 +9,7 @@ mkdir -p "$apps_dir"
 cat > "$desktop_file" <<EOF
 [Desktop Entry]
 Type=Application
-Name=VODKA Linux + AMD
+Name=RadeonVI
 Comment=Launch and tune GTA VI (Xbox Series X) on Linux + AMD RADV
 Exec=python3 $root/launcher/vodka_launcher.py
 Path=$root

@@ -2,7 +2,7 @@
 
 > **Repository:** [`https://github.com/Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI) · **[Back to Overview](README.md)** · **[☕ Buy Me a Coffee](https://www.buymeacoffee.com/andbal)** · **[❤️ Ko-fi](https://ko-fi.com/andbal)**<br>
 > **Built exclusively for Linux + AMD Radeon (Mesa RADV + GE-Proton + Native Wayland HDR10).** Fork of [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`), licensed under **GPL-3.0-or-later**.  
-> Delivers **Xbox Series X** visual parity, **0 critical GPU/shader errors**, native **10-bit HDR10** output, **FSR 3.1.6** upscaling & frame generation, a native **GTK4 + Libadwaita desktop launcher** with **PortWatch Labs** integration ([`playability.minixs.dev`](https://playability.minixs.dev) & [`4lwayz/portwatch-vi`](https://github.com/4lwayz/portwatch-vi)), and automated hands-free `/dev/uinput` 360° benchmarking.
+> Supports HDR10, FSR upscaling and frame generation, a GTK4 desktop launcher and automated benchmarking. [Ultrawide setup, fork comparison and results](docs/ultrawide-amd.md)
 
 ---
 
@@ -150,7 +150,7 @@ Leave these at their defaults on Linux: frame warp (NVIDIA only), `LARP_DLSS_KEE
 ```
 
 ### 2. Configure Local Paths (`linux.env`, untracked in git)
-Copy [`linux.env.example`](linux.env.example) to `linux.env` in the repository root, then edit it (or use the GUI Launcher's **Paths & Build** tab):
+Copy [`linux.env.example`](linux.env.example) to `linux.env` in the repository root, then edit it (or use the GUI Launcher's **Setup** tab):
 ```bash
 cp linux.env.example linux.env
 # GAME_DIR="/path/to/GTA6"
@@ -171,15 +171,21 @@ Install an application menu shortcut (`~/.local/share/applications/vodka-linux-a
 ```bash
 ./scripts/install-desktop.sh
 ```
-The launcher provides 4 tabs:
-- **Play & Status:** Hardware/VRAM/Wayland status banner, 1-click **Play 4K HDR10 / 4K SDR / 1440p HDR10 / 360° Auto-Bench**, **Verify Log Health**, **Backup Saves**, and live log tailing.
-- **Graphics & Tuning:** Synced `settings.ini` editor (FPS cap, FSR 3.1.6 / XeSS, mode, sharpening, FG 2x) + Linux/AMD switches (HDR10, Paper White nits, `LARP_PERF_OVERLAY`, `LARP_MIP_BIAS`, `LARP_ASYNC_COMPUTE`, `LARP_RT_FAST_TRACE`, `LARP_OPT_RELEASE_HELD`).
-- **PortWatch Labs:** 1-click **PortWatch Lab RT** & **4K HDR10 FG** runs, `lab_runs.json` history (Avg / 1% Low / 0.1% Low / Spin / Stability), **Export Sanitized Lab Bundle (.zip)** (scrubs `/home/<user>`, mounts, Wine drives, local usernames/hostnames, emails, IPs, and ANSI codes), **Copy PortWatch Markdown**, optional **Custom Labs Endpoint Upload**, and quick links to [`playability.minixs.dev`](https://playability.minixs.dev) & [`4lwayz/portwatch-vi`](https://github.com/4lwayz/portwatch-vi).
-- **Paths & Build:** Edit `linux.env`, rebuild `vodka.exe`, and install the desktop entry.
+The English launcher has five tabs.
+
+- **Play** shows the selected output and estimated FSR render size, HDR, readiness checks, benchmarks and save backups. Play uses the displayed choice immediately. Save display remembers it.
+- **Log** shows the current log and runs the health check.
+- **Graphics** edits FSR, XeSS, sharpening, FPS cap, frame generation, mip bias and AMD options. Save after selecting a preset.
+- **PortWatch Lab** keeps run history and exports sanitized bundles. The standard evidence profile still requires 3840×2160.
+- **Setup** selects game, runtime, Proton, driver and data paths. It also builds the engine and installs the desktop entry.
 
 ### 4. CLI Usage & Automated Benchmarking
 ```bash
-# Play 4K HDR10 (default)
+# Use one of the outputs listed in scripts/lib/resolutions.txt
+./scripts/run-linux.sh --resolution 5120x1440 --sdr
+python3 scripts/auto-bench.py --resolution 3440x1440 --sdr --mode quality --fg off
+
+# Play 4K HDR10
 ./scripts/run-linux.sh --4k --hdr
 
 # Play 4K HDR10 with MangoHud overlay (config/mangohud.conf)
