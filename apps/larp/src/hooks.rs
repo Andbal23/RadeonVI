@@ -49,6 +49,47 @@ pub fn fence_wait(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Detours the title's spatial audio endpoint initializer
+/// (`larp_game::hooks::SpatialAudioInit`) to diagnose COM failures on the
+/// default endpoint and fall back to a working spatial render endpoint.
+/// Call before the title runs. Ported from larpcity/larp v1.3.0 (#3179).
+pub fn spatial_audio_init(blake3_hex: &str, base: usize) {
+    let Some(spec) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.spatial_audio_init.as_ref()) else {
+        tracing::debug!("hook: none for this build (spatial audio fallback)");
+        return;
+    };
+    // SAFETY: `spec` is looked up by this image's BLAKE3 hash and no title
+    // thread runs yet.
+    match unsafe { larp_hle::spatial_fallback::install(base, spec) } {
+        Ok(()) => tracing::info!(
+            "hook: spatial audio initializer at title+{:#x} hooked for COM diagnostics and endpoint fallback",
+            spec.init.rva
+        ),
+        Err(e) => tracing::warn!(
+            "hook: spatial audio initializer at title+{:#x} not hooked: {e}",
+            spec.init.rva
+        ),
+    }
+}
+
+/// Release the stream manager's lock even when the mixer has no output.
+/// This leaves endpoint selection and the nonzero-output path unchanged.
+///
+/// # Safety
+/// `base` must map the image identified by `blake3_hex` before the title runs.
+pub unsafe fn audio_mix_unlock(blake3_hex: &str, base: usize) {
+    let Some(p) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.audio_mix_unlock) else {
+        tracing::debug!("hook: none for this build (audio mix unlock)");
+        return;
+    };
+    // SAFETY: the caller supplies the idle image for this table. The loader
+    // checks the original branch bytes before changing its displacement.
+    match unsafe { larp_loader::patch(base + p.rva, p.old, p.new) } {
+        Ok(()) => tracing::info!("hook: audio mix unlocks when it has no output (title+{:#x})", p.rva),
+        Err(e) => tracing::warn!("hook: audio mix unlock at title+{:#x} not patched: {e}", p.rva),
+    }
+}
+
 #[repr(C)]
 struct FenceDesc {
     context: usize,
@@ -384,7 +425,7 @@ fn enlarge_render_pools(c: &larp_game::hooks::Capacities, base: usize) -> bool {
 /// at title+0x247AF2D).
 ///
 /// Each set has two RGBA8 buffers in 128x128 tiles of 64 KiB. The title
-/// uses a 4K UI plane, optional at 4K on RadeonVI. With VI-Ultrawide applied
+/// uses a 4K UI plane below 4K and none at 4K. With VI-Ultrawide applied
 /// the UI can have its own scale, and the leftover check is disabled.
 fn backbuffer_budget(
     c: &larp_game::hooks::Capacities,
@@ -1157,9 +1198,9 @@ pub fn world_started() -> bool {
 /// wait for the host pipelines of what it created
 /// (`larp_gpu::pipeline`, `make::wait_until_all_made`).
 extern "system" fn phases_created() -> u64 {
+    PHASES_BUILT.store(true, Ordering::Relaxed);
     // SAFETY: the function as it was; it takes no argument.
     let original: extern "system" fn() -> u64 = unsafe { std::mem::transmute(PHASES_CREATE.load(Ordering::Acquire)) };
-    PHASES_BUILT.store(true, Ordering::Relaxed);
     let result = original();
     larp_hle::modules::d3d12x::wait_until_all_made();
     result
@@ -2417,7 +2458,11 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     match unsafe {
         larp_loader::detour(base + f.rva, f.entry, f.rip_relative, first_person_select as *const () as usize, &FIRST_PERSON_SELECT)
     } {
-        Ok(()) => tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva),
+        Ok(()) => {
+            tracing::debug!("hook: the camera selector at title+{:#x} (first-person view, F7 or the menu)", f.rva);
+            // SAFETY: same idle, hash-identified image as the selector above.
+            unsafe { crate::first_person_fov::install(blake3_hex, base) };
+        }
         Err(e) => tracing::warn!("hook: the camera selector at title+{:#x} not placed: {e}; the first-person option does nothing", f.rva),
     }
 }
@@ -2975,7 +3020,7 @@ mod range_allocator_tests {
 
 #[cfg(test)]
 mod backbuffer_budget_tests {
-    use super::{backbuffer_budget_for, backbuffer_budget_for_ui, backbuffer_target, budget_now};
+    use super::{backbuffer_budget_for, backbuffer_target, budget_now};
     use crate::mods::UltrawideTarget;
 
     #[test]
@@ -2995,8 +3040,7 @@ mod backbuffer_budget_tests {
     #[test]
     fn budgets_match_the_title_at_every_listed_output() {
         // Series X stock (two 4K buffers) and Series S stock (1080p + the UI plane's 4K set).
-        assert_eq!(backbuffer_budget_for_ui(3840, 2160, None, false), Some(0x0400_0000));
-        assert_eq!(backbuffer_budget_for_ui(3840, 2160, None, true), Some(0x0800_0000));
+        assert_eq!(backbuffer_budget_for(3840, 2160, None), Some(0x0400_0000));
         assert_eq!(backbuffer_budget_for(1920, 1080, None), Some(0x0520_0000));
         assert_eq!(backbuffer_budget_for(2560, 1440, None), Some(0x05E0_0000));
         assert_eq!(backbuffer_budget_for(1664, 936, None), Some(0x04E0_0000));

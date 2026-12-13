@@ -157,6 +157,10 @@ pub(crate) struct Shadow {
     /// Never read back over PCIe: every snapshot, compare and merge path
     /// only ever takes copies the GPU owns without one (`owned`).
     object_direct: Option<Box<objdirect::Direct>>,
+    /// Of a taken or uploaded copy (`LARP_REBAR_TAKEN` / `LARP_REBAR_BUFOBJ`):
+    /// persistent write-only CPU mapping of its `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// VRAM buffer (`0` when backed by `DEFAULT` heap / staging copy).
+    rebar_mapped: usize,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -2382,6 +2386,7 @@ impl Shadow {
             lines: None,
             uploaded: None,
             object_direct: None,
+            rebar_mapped: 0,
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2426,34 +2431,65 @@ impl Shadow {
     /// placed before (`crate::ownedslab`), so it is still zeroed.
     fn owned_copy(start: u64, len: u64, window: bool) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
-            let buffer = match &place {
-                crate::poolheap::Where::Placed(heap, offset) => host()?
-                    .owned_title_buffer(size, Some((heap, *offset)))
-                    .filter(|buffer| crate::poolheap::hold(buffer, heap)),
-                crate::poolheap::Where::Tiled(heap, tiles) => host()?
-                    .owned_title_buffer_reserved(size)
-                    .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
-            };
-            if buffer.is_none() {
-                crate::poolheap::refused();
-            }
-            buffer
-        });
-        // Else placed with other copies (`crate::ownedslab`), zeroed as a
-        // committed buffer is.
+        let taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        let readback = if taken {
+            crate::copyback::readbacks::of(start as usize, len as usize)
+        } else {
+            None
+        };
+        // `LARP_REBAR_TAKEN` (from freaky-larp): back non-readback taken buffers
+        // directly in ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM and write directly
+        // on the CPU in `owned_upload`, eliminating ~8 MB/frame of staging copies
+        // and `copy_fence` stalls. Default ON on ReBAR GPUs; set `LARP_REBAR_TAKEN=0` to disable.
+        static REBAR_TAKEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_rebar_taken = taken
+            && readback.is_none()
+            && *REBAR_TAKEN.get_or_init(|| {
+                !matches!(
+                    std::env::var("LARP_REBAR_TAKEN").ok().as_deref().map(str::trim),
+                    Some("0" | "off" | "false" | "OFF" | "FALSE")
+                )
+            });
         let mut slab = None;
-        let pooled = pooled.or_else(|| {
-            let (heap, offset, placed) = crate::ownedslab::place(size)?;
-            let buffer = host()?
-                .owned_title_buffer(size, Some((&heap, offset)))
-                .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
-            slab = Some(placed);
-            Some(buffer)
-        });
-        let buffer = match pooled {
-            Some(buffer) => buffer,
-            None => host()?.owned_title_buffer(size, None)?,
+        let mut rebar_mapped = 0usize;
+        let buffer = if use_rebar_taken
+            && let Some((buf, ptr)) = host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+        {
+            static SAID_TAKEN: std::sync::Once = std::sync::Once::new();
+            SAID_TAKEN.call_once(|| {
+                tracing::info!("taken buffers: direct ReBAR GPU_UPLOAD VRAM enabled (LARP_REBAR_TAKEN=1)");
+            });
+            rebar_mapped = ptr as usize;
+            buf
+        } else {
+            let pooled = if window { None } else { crate::poolheap::buffer_where(start as usize, size) }.and_then(|place| {
+                let buffer = match &place {
+                    crate::poolheap::Where::Placed(heap, offset) => host()?
+                        .owned_title_buffer(size, Some((heap, *offset)))
+                        .filter(|buffer| crate::poolheap::hold(buffer, heap)),
+                    crate::poolheap::Where::Tiled(heap, tiles) => host()?
+                        .owned_title_buffer_reserved(size)
+                        .filter(|buffer| crate::poolheap::map(buffer, heap, tiles)),
+                };
+                if buffer.is_none() {
+                    crate::poolheap::refused();
+                }
+                buffer
+            });
+            // Else placed with other copies (`crate::ownedslab`), zeroed as a
+            // committed buffer is.
+            let pooled = pooled.or_else(|| {
+                let (heap, offset, placed) = crate::ownedslab::place(size)?;
+                let buffer = host()?
+                    .owned_title_buffer(size, Some((&heap, offset)))
+                    .filter(|buffer| crate::poolheap::hold(buffer, &heap))?;
+                slab = Some(placed);
+                Some(buffer)
+            });
+            match pooled {
+                Some(buffer) => buffer,
+                None => host()?.owned_title_buffer(size, None)?,
+            }
         };
         crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}, the GPU's"));
         // SAFETY: a live buffer.
@@ -2463,7 +2499,8 @@ impl Shadow {
         shadow.window = window;
         shadow.owned = true;
         shadow.slab = slab;
-        shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
+        shadow.rebar_mapped = rebar_mapped;
+        shadow.taken = taken;
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         OWNED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         if window {
@@ -2472,7 +2509,7 @@ impl Shadow {
         if shadow.taken {
             TAKEN_LIVE[0].fetch_add(1, Ordering::Relaxed);
             TAKEN_LIVE[1].fetch_add(size, Ordering::Relaxed);
-            shadow.readback = crate::copyback::readbacks::of(start as usize, len as usize);
+            shadow.readback = readback;
         }
         tracing::trace!(
             start = format_args!("{start:#x}"),
@@ -2654,11 +2691,37 @@ impl Shadow {
         } else {
             None
         };
-        let (buffer, object_direct, slab) = match direct {
-            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None),
+        // `LARP_REBAR_BUFOBJ` (from freaky-larp): back buffer objects directly in
+        // ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM and write directly on the CPU in
+        // `owned_upload`, eliminating ~20 MB/frame of staging copies and `copy_fence`
+        // stalls. Default ON on ReBAR GPUs unless `LARP_OBJECT_DIRECT` is active or
+        // `LARP_REBAR_BUFOBJ=0` is set.
+        static REBAR_BUFOBJ: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_rebar_bufobj = !crate::bufobj::direct_wanted()
+            && *REBAR_BUFOBJ.get_or_init(|| {
+                !matches!(
+                    std::env::var("LARP_REBAR_BUFOBJ").ok().as_deref().map(str::trim),
+                    Some("0" | "off" | "false" | "OFF" | "FALSE")
+                )
+            });
+        let (buffer, object_direct, slab, rebar_mapped) = match direct {
+            Some((buffer, map)) => (buffer, Some(Box::new(objdirect::Direct::new(map))), None, 0usize),
+            None if use_rebar_bufobj => match host()?.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true) {
+                Some((buffer, map)) => {
+                    static SAID_BUFOBJ: std::sync::Once = std::sync::Once::new();
+                    SAID_BUFOBJ.call_once(|| {
+                        tracing::info!("buffer objects: direct ReBAR GPU_UPLOAD VRAM enabled (LARP_REBAR_BUFOBJ=1)");
+                    });
+                    (buffer, None, None, map as usize)
+                }
+                None => match crate::ownedslab::shadow_buffer(size, false) {
+                    Some((buffer, placed)) => (buffer, None, Some(placed), 0usize),
+                    None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None, 0usize),
+                },
+            },
             None => match crate::ownedslab::shadow_buffer(size, false) {
-                Some((buffer, placed)) => (buffer, None, Some(placed)),
-                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None),
+                Some((buffer, placed)) => (buffer, None, Some(placed), 0usize),
+                None => (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None, None, 0usize),
             },
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
@@ -2669,6 +2732,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.object_direct = object_direct;
+        shadow.rebar_mapped = rebar_mapped;
         shadow.slab = slab;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4540,6 +4604,42 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    // Direct ReBAR GPU_UPLOAD VRAM write (`LARP_REBAR_BUFOBJ` / `LARP_REBAR_TAKEN`):
+    // bypass staging allocation, `OWNED_SENDS`, and `copy_queue` / `copy_fence`.
+    if shadow.rebar_mapped != 0 {
+        // SAFETY: `rebar_mapped` is a persistently mapped `GPU_UPLOAD` buffer of
+        // at least `shadow.len` bytes alive for the lifetime of `shadow`.
+        let into = unsafe { std::slice::from_raw_parts_mut(shadow.rebar_mapped as *mut u8, shadow.len as usize) };
+        if let Some(object) = &shadow.uploaded {
+            let why = match why {
+                Upload::First => crate::bufobj::Sent::First,
+                Upload::Written | Upload::Readback => crate::bufobj::Sent::Close,
+            };
+            #[cfg(feature = "diagnostics")]
+            {
+                let mut beside = vec![0u8; shadow.len as usize];
+                if !crate::host::read_title(shadow.start as *const u8, &mut beside) {
+                    beside.fill(0);
+                }
+                into.copy_from_slice(&beside);
+                crate::bufobj::sent(object, why, &beside);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                if !crate::host::read_title(shadow.start as *const u8, into) {
+                    into.fill(0);
+                }
+                crate::bufobj::sent(object, why, into);
+            }
+            return;
+        }
+        if shadow.readback.is_none() {
+            if !crate::host::read_title(shadow.start as *const u8, into) {
+                into.fill(0);
+            }
+            return;
+        }
+    }
     // `LARP_OBJECT_DIRECT`: a close's bytes written in place where the marks
     // allow it (falls through to the queued upload otherwise).
     if matches!(why, Upload::Written) && shadow.object_direct.is_some() && objdirect::written(shadow) {
