@@ -728,7 +728,7 @@ class VodkaLauncherWindow(Adw.ApplicationWindow):
         group = Adw.PreferencesGroup(title="Paths (linux.env)", description="Local paths stay untracked outside git")
         self.path_entries: dict[str, Adw.EntryRow] = {}
         for key, title in [
-            ("GAME_DIR", "GTA VI Folder (game_scarlett_master.exe)"),
+            ("GAME_DIR", "Game folder (contains game_scarlett_master.exe)"),
             ("PROTON_DIR", "GE-Proton Folder"),
             ("MESA_ICD", "Mesa RADV ICD JSON (optional)"),
             ("VKD3D_DLL_DIR", "Custom vkd3d-proton build (optional; default: Proton's own vkd3d-proton)"),

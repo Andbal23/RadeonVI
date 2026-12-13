@@ -1968,7 +1968,7 @@ fn eval_pad(
         let key = if flying { b.flight.remaining(vk) } else { vk };
         key != 0 && held(key)
     };
-    // Holding D-Pad Down opens GTA VI's Quick Navigation / Camera overlay
+    // Holding D-Pad Down opens the Quick Navigation / Camera overlay
     // (`CINEMATIC [Esc]`, `MARKERS [Tab][Q]`, `CAMERA 1/2/3 [Space]`); yield
     // Space handbrake and aircraft yaw/shoot overrides so overlay buttons work
     // natively in cars and aircraft while keeping W/S/A/D driving intact.
@@ -2440,10 +2440,10 @@ const SPRINT_TAP_OFF: Duration = Duration::from_millis(90);
 /// How the optional dedicated `Sprint` key behaves while moving (`SprintMode` in bindings.ini).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum SprintMode {
-    /// A tapped over and over while moving (GTA Standard layout full sprint).
+    /// A tapped over and over while moving (standard layout full sprint).
     #[default]
     TapA,
-    /// A held while moving (GTA Standard layout jog / Hold-to-Sprint).
+    /// A held while moving (standard layout jog / Hold-to-Sprint).
     HoldA,
     /// Left stick clicked once as the player starts moving (Standard FPS preset; crouches on default layout).
     Click,

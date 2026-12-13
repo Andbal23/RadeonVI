@@ -166,7 +166,7 @@ if [[ -z "$game_exe" && -n "${GAME_DIR:-}" ]]; then
     game_exe="$GAME_DIR/game_scarlett_master.exe"
 fi
 if [[ -z "$game_exe" || ! -f "$game_exe" ]]; then
-    fail_or_report "game" "GAME_EXE or GAME_DIR must point to GTA6 (game_scarlett_master.exe)."
+    fail_or_report "game" "Set GAME_EXE to game_scarlett_master.exe or GAME_DIR to its containing folder."
 elif [[ "$mode" == "check" ]]; then
     check_line ok "game" "game_scarlett_master.exe found"
 fi

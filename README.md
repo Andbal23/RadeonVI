@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/assets/banner.svg" alt="RadeonVI — Linux + AMD RDNA 2 / RDNA 3 Engine" width="100%">
+  <img src=".github/assets/banner.svg" alt="RadeonVI — Xbox Series compatibility layer for Linux on AMD Radeon" width="100%">
 </p>
 
 <div align="center">
@@ -17,11 +17,11 @@
 
 ---
 
-**RadeonVI** (`vodka-linux-amd`) is a Linux-first, AMD Radeon (RDNA 2 / RDNA 3) Xbox Series compatibility and performance engine forked from [`skuza-oss/vodka`](https://github.com/skuza-oss/vodka) (`v0.6.3`, originally derived from `larp` / `VIctory`).
+**RadeonVI** is an Xbox Series Direct3D 12 compatibility layer for Linux on AMD Radeon GPUs. It uses GE-Proton, vkd3d-proton and Mesa RADV. The project is based on [VODKA](https://github.com/skuza-oss/vodka), which builds on the work of the larp and VIctory communities.
 
-RadeonVI targets Mesa RADV, GE-Proton, Resizable BAR and Wayland HDR10. The Linux launcher includes six ultrawide presets, FSR controls and an experimental direct buffer upload option. [Read the fork comparison and ultrawide test results](docs/ultrawide-amd.md).
+The Linux launcher offers six ultrawide presets, FSR controls and an experimental direct buffer upload option. [Read the fork comparison and ultrawide test results](docs/ultrawide-amd.md).
 
-> **Legal & Asset Notice:** This repository contains **zero** copyrighted game executables, assets, saves, shader caches, or proprietary SDK binaries. Supply your own legally obtained Xbox Series title copy. Replacement HLSL shaders are written from scratch or adapted from the layer's own translation pipeline under GPLv3.
+You supply your own game files and any required vendor runtimes. The engine bundles contain the compatibility layer, replacement shaders, launch scripts and documentation.
 
 ---
 
@@ -141,4 +141,4 @@ RadeonVI ([`Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI)) is licens
 - **[VODKA (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka)** — Direct upstream base compatibility layer, replacement HLSL foundation, `sendprep`, `heapfeed`, `warm-manifest-v1.bin`, `F10` overlay, and upscaler/FG framework.
 - **[VIctory-xmem (`lobomfz/VIctory-xmem`)](https://github.com/lobomfz/VIctory-xmem)** — RDNA native float lowering, RADV driver insights (`radv_disable_dcc_stores`, `memory_allocator_skip_image_heap_clear`), and HWRT/memory architecture inspiration.
 - **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** & **[`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd)** — 2M descriptor heap layout (`heap-2097152`), Linux Proton/RADV research, and FSR override conventions.
-- **Broader ecosystem:** **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak), **[XCL](https://github.com/ivall/xcl)** (ivall), **[CNF-larp-GTA-6](https://github.com/roystonfernz21/CNF-larp-GTA-6)**, **[Community Enhanced larp](https://github.com/gamingwithhomie/larp)**, **Darner**, **OceanDrive**, **GIMZZY**, **[VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)** (outcome), **DropItLikeItsHot**, **MiniXS**, and **Boxon**.
+- **Broader ecosystem:** **[VIctory](https://github.com/Marvisak/VIctory)** (Marvisak), **[XCL](https://github.com/ivall/xcl)** (ivall), **[CNF-larp by roystonfernz21](https://github.com/roystonfernz21/CNF-larp-GTA-6)**, **[Community Enhanced larp](https://github.com/gamingwithhomie/larp)**, **Darner**, **OceanDrive**, **GIMZZY**, **[VI-Ultrawide](https://github.com/outcome/VI-Ultrawide)** (outcome), **DropItLikeItsHot**, **MiniXS**, and **Boxon**.

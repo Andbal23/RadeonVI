@@ -6,22 +6,11 @@
 
 ---
 
-## Why `vodka-linux-amd` Leads on Linux + AMD
+## Linux and AMD support
 
-Stock Windows-only layers either crash in AMD's shader compiler, disable graphics shader replacements on non-NVIDIA GPUs, drop compute shaders on Wave64, or lose HDR and crispness under XWayland. `vodka-linux-amd` combines the strongest RDNA 2 / Linux engineering across layers into one clean, reproducible tree:
+RadeonVI uses Mesa RADV and vkd3d-proton for Direct3D 12 on Linux. The build produces replacement shaders for both supported descriptor heap sizes. Runtime options include FSR, HDR10 on compatible Wayland displays and an optional performance overlay.
 
-| Feature / Capability | `vodka-linux-amd` | Stock VODKA `v0.5.5` | `MiniXS v2.1.1` | `LarpCity` (AMD) |
-| :--- | :---: | :---: | :---: | :---: |
-| **Native Linux Build + `dxc` Dual-Heap (`1M` + `2M`)** | **Yes (104 AMD shaders)** | Windows-only | Windows-only | Partial |
-| **RDNA 2 Native Float Lowering (`host_amd`, 5-bit `FMax/FMin/med3/fract`)** | **Yes** | Partial | Yes | Partial |
-| **Wave64 Partial-Wave FP16 `half_sum` (`waveActiveBallot`)** | **0 dropped shaders** | Drops 14–41 dispatches/frame | Yes | Drops |
-| **Quad-Mask Variant Fallback for Replaced Pixel Shaders** | **Exact Series X parity** | Drawn whole (warn) | Partial | Partial |
-| **Startup FSR / XeSS Negative Mip-Bias (`auto-soft`)** | **Active from Frame 1 (`-0.788` / `-0.585`)** | `0.000` on startup samplers | Manual | Manual |
-| **Native Wayland HDR10 (`winewayland.drv` + `G2084_NONE_P2020`)** | **Yes (`1499 nits` verified)** | SDR under Wine | SDR (`hdr: false`) | SDR |
-| **FSR 3.1.6 Upscaler + Fixed FG Disocclusion (`meters` + `frame_ms`)** | **Yes** | Upstream FG jitter | Older FSR | Older FSR |
-| **AMD/Linux `drivercache` VirtualQuery Stall Skip** | **Yes (`0 ms`)** | 5×276 ms stalls | N/A | N/A |
-| **Native GTK4 + Libadwaita Launcher & PortWatch Labs** | **Yes** | Windows WebView2 | Tauri AppImage | Windows |
-| **Hands-Free `/dev/uinput` 360° Spin Auto-Bench + `1% / 0.1%` Lows** | **Yes (`scripts/auto-bench.py`)** | No | Manual PresentMon | No |
+See the [comparison and test notes](docs/ultrawide-amd.md) for the upstream projects, tested configurations and measurement limits.
 
 ---
 
@@ -61,10 +50,10 @@ Single-run tuning checks kept the existing defaults. `RADV_EXPERIMENTAL=transfer
 
 ---
 
-## Key Xbox Series X Parity & RDNA 2 Optimizations
+## RDNA 2 graphics and performance changes
 
 1. **Zero Dropped Compute Shaders on Wave64 (`crates/larp-shader/src/emit/lower.rs`):**  
-   Ported partial-wave fp16 `half_sum()` using `waveActiveBallot` + `unaryBits.i32` (`firstbitlo`), fixing the two GTA VI compute shaders (`b22a16a178976e1b`, `a26a38d61f256901`) that previously dropped 14–41 dispatches per frame.
+   Ported partial-wave fp16 `half_sum()` using `waveActiveBallot` + `unaryBits.i32` (`firstbitlo`), fixing two compute shaders (`b22a16a178976e1b`, `a26a38d61f256901`) that previously dropped 14–41 dispatches per frame.
 2. **Exact Quad-Sample Masking for Replaced Pixel Shaders (`crates/larp-gpu/src/pipeline.rs`):**  
    Replaced G-buffer pixel shaders (`43e24028d4a1faef`, `43fc2af1f70920f1`) now compile translated quad-mask variants on demand whenever a draw uses a quad sample mask—restoring exact Series X alpha-dither/stipple foliage fades while keeping fast HLSL replacements for all unmasked draws.
 3. **104 AMD 2M-Heap Shader Replacements (`crates/larp-gpu/src/shader_replace.rs`):**  
@@ -153,7 +142,7 @@ Leave these at their defaults on Linux: frame warp (NVIDIA only), `LARP_DLSS_KEE
 Copy [`linux.env.example`](linux.env.example) to `linux.env` in the repository root, then edit it (or use the GUI Launcher's **Setup** tab):
 ```bash
 cp linux.env.example linux.env
-# GAME_DIR="/path/to/GTA6"
+# GAME_DIR="/path/to/your/game"
 # VODKA_RUNTIME_DIR="/path/to/vodka-runtime"   # contains fsr/, xess/, SDL3.dll
 # PROTON_DIR and VKD3D_DLL_DIR are optional (default: newest GE-Proton and its own vkd3d-proton)
 ```
@@ -258,4 +247,5 @@ This fork ([`Andbal23/RadeonVI`](https://github.com/Andbal23/RadeonVI)) is licen
 - **VODKA ([`skuza-oss/vodka`](https://github.com/skuza-oss/vodka), GPL-3.0-or-later):** Base compatibility layer, replacement HLSLs, `sendprep`, `heapfeed`, `warm-manifest-v1.bin`, `F10` overlay, and XeSS/FSR/DLSS integration.
 - **VIctory-xmem ([`lobomfz/VIctory-xmem`](https://github.com/lobomfz/VIctory-xmem), GPL-3.0):** RDNA native float lowering (`max_min`, `med3`, `fract`, `trig_turns`), `nir_normalize_sin_cos` RADV insight, `memory_allocator_skip_image_heap_clear`, and `radv_disable_dcc_stores=true`.
 - **LarpCity ([`larpcity/larp`](https://github.com/larpcity/larp), GPL-3.0-or-later) & [`iceboerg00/larp-amd`](https://github.com/iceboerg00/larp-amd):** 2M descriptor heap layout (`heap-2097152`), Linux Proton/RADV tuning, and `LARP_FSR_VERSION` / `LARP_FSR_FG_VERSION` naming.
-- **Broader `larp` / `VIctory` ecosystem:** See [README.md](README.md#license-and-credits) for full upstream acknowledgements (`Marvisak/VIctory`, `ivall/xcl`, `Darner`, `CNF-larp-GTA-6`, `gamingwithhomie/larp`, `outcome/VI-Ultrawide`, `OceanDrive`, `Gimzzy`, `DropItLikeItsHot`, `MiniXS`, `Boxon`).
+
+See the [upstream and community acknowledgements](README.md#upstream--community-acknowledgements) for additional contributors.

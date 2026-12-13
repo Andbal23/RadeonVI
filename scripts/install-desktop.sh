@@ -10,7 +10,7 @@ cat > "$desktop_file" <<EOF
 [Desktop Entry]
 Type=Application
 Name=RadeonVI
-Comment=Launch and tune GTA VI (Xbox Series X) on Linux + AMD RADV
+Comment=Configure and launch RadeonVI on Linux with AMD Radeon graphics
 Exec=python3 $root/launcher/vodka_launcher.py
 Path=$root
 Icon=applications-games
