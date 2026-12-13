@@ -1047,6 +1047,18 @@ impl Feed {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
+            // With a mapped heap, put_direct flushes the previous small write
+            // before checking any stripe. Nothing could ever join that write.
+            // Snapshot directly into available staging, retaining the buffered
+            // fallback if an arena must be made outside the lock.
+            if self.direct != 0 && self.pending_small.is_empty()
+                && let Ok(piece) = self.staging.cut_from(byte_len as u64, made)
+            {
+                let data = piece.data;
+                self.push_queued(piece, (from - start) as u64, byte_len as u64);
+                self.snapshot(start, from, to, data);
+                return Ok(());
+            }
             if self.scratch.len() + byte_len > SCRATCH_CAP {
                 self.flush_pending(made)?;
             }
@@ -1109,19 +1121,23 @@ impl Feed {
             self.push_queued(piece, at, len);
             data
         };
+        self.snapshot(start, from, to, data);
+        Ok(())
+    }
+
+    fn snapshot(&mut self, _start: usize, from: usize, to: usize, data: *mut u8) {
         // With the check: take into the model first, then upload memory.
         // A queued snapshot remains private until send takes the feed lock.
         #[cfg(feature = "diagnostics")]
         if let Some(model) = &mut self.model {
-            let beside = &mut model[from - start..to - start];
+            let beside = &mut model[from - _start..to - _start];
             take(from, beside.as_mut_ptr(), to - from);
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            return Ok(());
+            return;
         }
         take(from, data, to - from);
-        Ok(())
     }
 
     /// `LARP_HEAP_DIRECT`: title bytes `[from, to)` of the heap to be written
@@ -3220,6 +3236,12 @@ pub(crate) fn line(frames: f64) {
         Event::Layer,
     ]
     .map(e);
+    if crate::host::log_uploads() {
+        tracing::info!(
+            "heap announcements MB/frame: writeback={:.3} flip={:.3} release={:.3} kick={:.3} retired={:.3} material={:.3} records={:.3} instances={:.3} layer={:.3} held_us={:.0}",
+            w.1, f.1, r.1, k.1, t.1, m.1, p.1, i.1, l.1, n(c[HELD_US]),
+        );
+    }
     tracing::debug!(
         "the fed graphics heap per frame: copies queued (MB) at cache write-backs {:.1} ({:.2}), the frame heaps' flip \
          {:.1} ({:.2}), transient releases {:.1} ({:.2}), transient kicks {:.1} ({:.2}), retired transient pages still held at an \

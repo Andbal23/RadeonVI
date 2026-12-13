@@ -461,6 +461,12 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
     let mut active = std::collections::BinaryHeap::new();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        // A single destination can receive many disjoint ranges in
+        // arbitrary order. Once sorted, they need no active heap.
+        if buffer.windows(2).all(|pair| pair[0].3 <= pair[1].1) {
+            spans.extend(buffer.iter().map(|&(_, from, copy, to)| CopySpan { copy, from, to }));
+            continue;
+        }
         let mut next = buffer.iter().peekable();
         let mut at = buffer[0].1;
         loop {
@@ -500,6 +506,13 @@ mod copy_span_tests {
     use super::copy_spans;
 
     #[test]
+    fn disjoint_sorted_destinations_keep_original_sources_across_overlaps() {
+        let uploads = [(2, 9, 3), (0, 3, 5), (1, 8, 1), (0, 4, 2), (2, 2, 7), (1, 0, 4)];
+        let got: Vec<_> = copy_spans(uploads.into_iter()).iter().map(|s| (s.copy, s.from, s.to)).collect();
+        assert_eq!(got, [(1, 3, 4), (3, 4, 6), (1, 6, 8), (5, 0, 4), (2, 2, 9), (0, 9, 12)]);
+    }
+
+    #[test]
     fn batches_match_uploads_applied_in_order() {
         // Nested overwrites, a covered upload, a partial overwrite, an
         // adjacent range, a gap and an independent destination.
@@ -523,6 +536,12 @@ mod copy_span_tests {
     }
 }
 
+/// Optional aggregate counters for release builds. No per-draw logging.
+pub(crate) fn log_uploads() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_LOG_UPLOADS").as_deref() == Ok("1"))
+}
+
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
 /// submissions put behind it ([`Host::behind_copies`]) with those it had
@@ -537,6 +556,12 @@ pub(crate) fn copy_line(frames: f64) {
     let mb = |v: u64| v as f64 / 1e6 / frames;
     let class = |k: CopyClass| (n(c[2 * k as usize]), mb(c[2 * k as usize + 1]));
     let [h, o, t, w] = [CopyClass::Heap, CopyClass::Object, CopyClass::Taken, CopyClass::Pieces].map(class);
+    if log_uploads() {
+        tracing::info!(
+            "uploads/frame: heap_copies={:.1} heap_mb={:.3} object_mb={:.3} taken_mb={:.3} pieces_mb={:.3} copy_lists={:.2} queue_waits={:.2}",
+            h.0, h.1, o.1, t.1, w.1, n(c[COPY_LIST_COUNT]), n(waits[1]),
+        );
+    }
     tracing::debug!(
         "the copy queue per frame: copies sent (MB) of the fed graphics heap {:.1} ({:.2}), of buffer objects {:.1} \
          ({:.2}), of taken buffers {:.1} ({:.2}), of pieces {:.1} ({:.2}); {:.1} lists, {:.1} fence \
@@ -7078,6 +7103,12 @@ fn late_line(frames: f64) {
     }
     {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
+        if log_uploads() {
+            tracing::info!(
+                "submission waits ms/frame: sync={:.3} value={:.3} stale={:.3} read={:.3} run={:.3} capacity={:.3} fence={:.3}",
+                w[WHY_SYNC], w[WHY_VALUE], w[WHY_STALE], w[WHY_READ], w[WHY_RUN], w[WHY_MOST], w[WHY_FENCE],
+            );
+        }
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
