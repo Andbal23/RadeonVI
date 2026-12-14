@@ -6031,7 +6031,7 @@ fn plan_card_order(runs: &[&HostList]) {
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
-    // writes, 5 a step that may write title memory anywhere.
+    // writes.
     struct Item {
         list: usize,
         step_idx: usize,
@@ -6063,7 +6063,9 @@ fn plan_card_order(runs: &[&HostList]) {
                 Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Arc::as_ptr(shadow) as usize),
                 &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
                 Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                Step::Run(_) => item(5, 0, 0, 0, 0),
+                // An arbitrary title write forces the entire submission to
+                // settle. Both thread-local plans were cleared on entry.
+                Step::Run(_) => return,
                 Step::Host(_) => continue,
             });
         }
@@ -6079,11 +6081,6 @@ fn plan_card_order(runs: &[&HostList]) {
     let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
         gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
     };
-    // A step that may write title memory anywhere settles the submission
-    // whatever is planned.
-    if items.iter().any(|t| t.kind == 5) {
-        return;
-    }
     if fill_late() {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
@@ -14292,10 +14289,12 @@ impl Batch {
         let timer = || (cfg!(feature = "diagnostics") || !PARALLEL).then(std::time::Instant::now);
         let record = |started: Option<std::time::Instant>, copied: usize| {
             let us = started.map_or(0, |at| at.elapsed().as_micros() as u64);
-            if !PARALLEL {
+            if !PARALLEL && us != 0 {
                 PREPARING[0].fetch_add(us, Ordering::Relaxed);
             }
-            bytes.fetch_add(copied as u64, Ordering::Relaxed);
+            if copied != 0 {
+                bytes.fetch_add(copied as u64, Ordering::Relaxed);
+            }
             us
         };
         let Gathered { shadow, from, to, .. } = &gathered;
@@ -14381,7 +14380,7 @@ impl Batch {
                 let me = std::thread::current().id();
                 let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
                 let n = self.refreshes.len() as u64;
-                let items: Vec<_> = self.refreshes.drain(..).collect();
+                let items = self.refreshes.drain(..);
                 let times_work = times.clone();
                 crate::shadow::wide_for_each(items, move |gathered| {
                     let at = std::time::Instant::now();
@@ -14403,7 +14402,7 @@ impl Batch {
             }
             #[cfg(not(feature = "diagnostics"))]
             {
-                let items: Vec<_> = self.refreshes.drain(..).collect();
+                let items = self.refreshes.drain(..);
                 crate::shadow::wide_for_each(items, copy);
             }
             let copied = bytes.swap(0, Ordering::Relaxed);
