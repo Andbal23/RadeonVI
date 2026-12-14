@@ -747,7 +747,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     coalesced_blocks: Vec::new(),
     scratch: Vec::new(),
     block_buf: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::for_heap("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -1047,7 +1047,7 @@ impl Feed {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
         if coalesce_on() && byte_len <= SMALL_MAX {
-            // With a mapped heap, put_direct flushes the previous small write
+            // With a mapped heap, put flushes the previous small write
             // before checking any stripe. Nothing could ever join that write.
             // Snapshot directly into available staging, retaining the buffered
             // fallback if an arena must be made outside the lock.
@@ -1141,30 +1141,31 @@ impl Feed {
     }
 
     /// `LARP_HEAP_DIRECT`: title bytes `[from, to)` of the heap to be written
-    /// in place into the card buffer, where [`direct::may`] allows it. The
+    /// in place into the card buffer, where [`direct::verdict`] allows it. The
     /// decision and the stripes' marks are made in this section of the
     /// feed's lock, so in order with the copies queued around it (never the
     /// shard path: announcements travel the feed's lock while in use); the bytes
     /// themselves are written by the caller once the lock is let go
     /// (`later`, counted in [`direct::writing`] so a cut waits for them).
-    /// With the check they are written here, through the model. False: not
-    /// taken (always, with the switch off); the caller queues the range.
-    fn put_direct(
+    /// All other writes enter the staging queue before returning.
+    fn put(
         &mut self,
         start: usize,
         from: usize,
         to: usize,
         made: &mut Option<Made>,
         later: &mut DirectWrites,
-    ) -> Result<bool, Want> {
+    ) -> Result<(), Want> {
         if self.direct == 0 {
-            return Ok(false);
+            return self.queue(start, from, to, made);
         }
-        // Buffered small writes hold older bytes: queue them first (marked
-        // pending, so `may` below holds the stripe if they overlap).
+        // Older buffered writes must mark their stripes first.
         self.flush_pending(made)?;
-        if !direct::may(from - start, to - start) {
-            return Ok(false);
+        let verdict = direct::verdict(from - start, to - start);
+        if verdict != direct::Verdict::InPlace {
+            self.queue(start, from, to, made)?;
+            direct::fallback(verdict, (to - from) as u64);
+            return Ok(());
         }
         let dst = (self.direct + (from - start)) as *mut u8;
         direct::wrote(from - start, to - start);
@@ -1177,10 +1178,10 @@ impl Feed {
             // SAFETY: `dst` maps `to - from` bytes of the card buffer (the
             // heap's range lies in it), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
-            return Ok(true);
+            return Ok(());
         }
         later.push((from, dst, to - from));
-        Ok(true)
+        Ok(())
     }
 }
 
@@ -2210,21 +2211,9 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                let direct = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
-                    Ok(direct) => direct,
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
-                };
-                if !direct {
-                    match feed.queue(start, a, b, &mut made) {
-                        Ok(()) => {}
-                        Err(want) => {
-                            wanted = Some((want, a));
-                            break;
-                        }
-                    }
+                if let Err(want) = feed.put(start, a, b, &mut made, &mut in_place) {
+                    wanted = Some((want, a));
+                    break;
                 }
                 {
                     kept += b - a;
@@ -3238,8 +3227,9 @@ pub(crate) fn line(frames: f64) {
     .map(e);
     if crate::host::log_uploads() {
         tracing::info!(
-            "heap announcements MB/frame: writeback={:.3} flip={:.3} release={:.3} kick={:.3} retired={:.3} material={:.3} records={:.3} instances={:.3} layer={:.3} held_us={:.0}",
+            "heap announcements MB/frame: writeback={:.3} flip={:.3} release={:.3} kick={:.3} retired={:.3} material={:.3} records={:.3} instances={:.3} layer={:.3} held_us={:.0} arenas_total={} dedicated_total={}",
             w.1, f.1, r.1, k.1, t.1, m.1, p.1, i.1, l.1, n(c[HELD_US]),
+            MADE[0].load(Ordering::Relaxed), MADE[1].load(Ordering::Relaxed),
         );
     }
     tracing::debug!(

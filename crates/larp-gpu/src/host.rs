@@ -4879,8 +4879,28 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// If the first flight is blocked, return the precise fence to wait on.
+fn landable(
+    line: impl Iterator<Item = Option<(usize, u64)>>,
+    completed: [u64; 2],
+) -> Result<usize, (usize, u64)> {
+    let mut ready = 0;
+    for item in line {
+        if let Some((q, fence)) = item && fence > completed[q] {
+            return if ready == 0 { Err((q, fence)) } else { Ok(ready) };
+        }
+        ready += 1;
+    }
+    Ok(ready)
+}
+
+#[test]
+fn relay_stops_at_first_unfinished_flight_and_keeps_signals_ordered() {
+    let line = [Some((1, 8)), None, Some((0, 9)), None, Some((1, 10))];
+    assert_eq!(landable(line.into_iter(), [9, 7]), Err((1, 8)));
+    assert_eq!(landable(line.into_iter(), [8, 10]), Ok(2));
+    assert_eq!(landable(line.into_iter(), [9, 8]), Ok(4));
+    assert_eq!(landable(line.into_iter(), [9, 10]), Ok(5));
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -4905,6 +4925,20 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
+
+// Experimental headroom for GPU-bound workloads. This only changes
+// backpressure. All memory dependencies and fence checks still apply.
+fn flight_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("RADEONVI_FLIGHT_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|n| (LATE_MOST..=1024).contains(n))
+            .unwrap_or(LATE_MOST)
+    })
+}
+
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -5539,10 +5573,11 @@ const WHY_STALE: usize = 5;
 const WHY_READ: usize = 6;
 const WHY_RUN: usize = 7;
 const WHY_MOST: usize = 8;
+const WHY_RESULTS: usize = 9;
 const WHY_FENCE: usize = 10;
 
 /// Since the last frame-rate line: submissions sent without a wait;
-/// settles; settles by reason ([`WHY_SYNC`]..; 3, 9 and 11 unused);
+/// settles; settles by reason ([`WHY_SYNC`]..; 3 and 11 unused);
 /// microseconds settles waited for the card; value waits met by a flight's
 /// bottom-of-pipe write; fence signals set behind flights.
 /// Then: the settles for title memory read, by what read it (a buffer
@@ -6967,21 +7002,18 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<(usize, u64)>> = line
-                    .line
-                    .iter()
-                    .map(|l| match l {
-                        Late::Run(flight) => Some((flight.queue, flight.fence)),
-                        _ => None,
-                    })
-                    .collect();
+                // Query once per queue. Stop scanning at the first blocker
+                // without allocating a temporary fence list under LINE.
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
-                if n == 0 {
-                    // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
-                }
+                let fences = line.line.iter().map(|item| match item {
+                    Late::Run(flight) => Some((flight.queue, flight.fence)),
+                    _ => None,
+                });
+                let n = match landable(fences, completed) {
+                    Ok(n) => n,
+                    Err(fence) => break Err(fence),
+                };
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -7081,7 +7113,7 @@ fn late_line(frames: f64) {
         s[16],
         s[17],
         s[WHY_RUN],
-        s[WHY_MOST],
+        s[WHY_MOST] + s[WHY_RESULTS],
         s[WHY_FENCE],
         s[13],
         s[14],
@@ -7105,8 +7137,8 @@ fn late_line(frames: f64) {
         let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
         if log_uploads() {
             tracing::info!(
-                "submission waits ms/frame: sync={:.3} value={:.3} stale={:.3} read={:.3} run={:.3} capacity={:.3} fence={:.3}",
-                w[WHY_SYNC], w[WHY_VALUE], w[WHY_STALE], w[WHY_READ], w[WHY_RUN], w[WHY_MOST], w[WHY_FENCE],
+                "submission waits ms/frame: sync={:.3} value={:.3} stale={:.3} read={:.3} run={:.3} lists={:.3} results={:.3} fence={:.3} limit={}",
+                w[WHY_SYNC], w[WHY_VALUE], w[WHY_STALE], w[WHY_READ], w[WHY_RUN], w[WHY_MOST], w[WHY_RESULTS], w[WHY_FENCE], flight_limit(),
             );
         }
         tracing::debug!(
@@ -7118,7 +7150,7 @@ fn late_line(frames: f64) {
             w[WHY_STALE],
             w[WHY_READ],
             w[WHY_RUN],
-            w[WHY_MOST],
+            w[WHY_MOST] + w[WHY_RESULTS],
             w[WHY_FENCE],
         );
     }
@@ -10945,14 +10977,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= flight_limit()
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < flight_limit());
         } else {
             LINE_MOVED.notify_one();
         }
@@ -11452,7 +11484,7 @@ impl Host {
             }
             sendprep::blocked();
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            self.settle(&mut submitted, WHY_RESULTS);
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of

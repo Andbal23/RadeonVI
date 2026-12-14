@@ -4,7 +4,7 @@
 //! by its number. Pieces are cut from arenas of [`ARENA`] bytes, and an arena
 //! is cut from again once nothing waits in it and the highest submission
 //! that took a piece of it has finished. A piece of more than
-//! [`ARENA_PIECE_MOST`] bytes is an upload buffer of its own, which the
+//! the user limit (normally [`ARENA_PIECE_MOST`]) gets a separate buffer, which the
 //! caller retires once its copy is on a queue.
 //!
 //! Each user keeps its own [`Staging`] behind its own lock (the buffer
@@ -79,6 +79,7 @@ impl Usage {
 
 /// A user's arenas.
 pub(crate) struct Staging<B = ID3D12Resource> {
+    arena_limit: u64,
     // Keep indices stable while queued pieces still refer to them.
     arenas: Vec<Option<Arena<B>>>,
     /// The arena pieces are cut from now.
@@ -130,17 +131,25 @@ impl Staging {
     /// No arenas yet. `name`: what its arenas are called on the host;
     /// `made`: told of each upload buffer made (whether an arena, bytes).
     pub(crate) const fn new(name: &'static str, made: fn(bool, u64)) -> Staging {
-        Staging { arenas: Vec::new(), current: None, name, made }
+        Staging { arena_limit: ARENA_PIECE_MOST, arenas: Vec::new(), current: None, name, made }
+    }
+
+    /// Frequent frame-heap writebacks can fill most of an arena. Reuse
+    /// the same fenced pool instead of making a dedicated buffer each frame.
+    pub(crate) const fn for_heap(name: &'static str, made: fn(bool, u64)) -> Staging {
+        let mut pool = Self::new(name, made);
+        pool.arena_limit = ARENA;
+        pool
     }
 
     /// Upload memory for `len` bytes: from an arena, or a buffer of its own
-    /// over [`ARENA_PIECE_MOST`]. Makes nothing: where that takes upload
+    /// over the arena limit. Makes nothing: where that takes upload
     /// memory not yet made, what is wanted, which the caller makes with its
     /// lock let go and cuts from with [`Staging::cut_with`].
     pub(crate) fn cut(&mut self, len: u64) -> Result<Piece, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        if len > self.arena_limit {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);
@@ -164,7 +173,7 @@ impl Staging {
     /// to the arenas, becomes the current one if that has no room for the
     /// piece, and the piece is cut from the current one. `Err(made)`, with
     /// nothing changed, where `made` cannot hold the piece (an arena for a
-    /// piece over [`ARENA_PIECE_MOST`], a buffer of its own shorter than
+    /// piece over the arena limit, a buffer of its own shorter than
     /// `len`): never for the `len` of the [`Want`] it was made for. The
     /// caller drops it with its lock let go.
     pub(crate) fn cut_with(&mut self, len: u64, made: Made) -> Result<Piece, Made> {
@@ -174,7 +183,7 @@ impl Staging {
             }
             return Ok(Piece { buffer: made.buffer, offset: 0, data: made.data, arena: None });
         }
-        if len > ARENA_PIECE_MOST {
+        if len > self.arena_limit {
             return Err(made);
         }
         let arena = Some(Arena { buffer: made.buffer, data: made.data, used: 0, usage: Usage::default() });
@@ -272,6 +281,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_main_fed_heap_pools_frame_sized_snapshots() {
+        let mut pool = Staging::for_heap("heap", |_, _| {});
+        let mut normal = Staging::new("other", |_, _| {});
+        assert!(normal.cut(12 << 20).err().unwrap().own);
+        assert!(!pool.cut(12 << 20).err().unwrap().own);
+        assert!(!pool.cut(ARENA).err().unwrap().own);
+        assert!(pool.cut(ARENA + 1).err().unwrap().own);
+    }
+
+    #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
         assert!(!usage.expired(12, 0));
@@ -308,6 +327,7 @@ mod tests {
                 None,
             ],
             current: Some(3),
+            arena_limit: ARENA_PIECE_MOST,
             name: "test upload",
             made: |_, _| {},
         };

@@ -92,7 +92,7 @@ pub(crate) fn may_write(copy: u64, direct: u64, finished: u64, cut: u64) -> bool
 
 /// Why a range may not be written in place ([`Marks::check`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
+pub(super) enum Verdict {
     InPlace,
     /// A queued copy into a stripe has not run (or not been cut).
     CopyPending,
@@ -146,7 +146,7 @@ impl Marks {
     fn wrote(&self, from: usize, to: usize, cut: u64) {
         for s in stripes_of(from, to) {
             if let Some(d) = self.direct.get(s) {
-                // Feed::put_direct is the only writer. The feed lock
+                // Feed::put is the only writer. The feed lock
                 // serializes it with cut_locked, and CUT never decreases.
                 // Repeated writes in a cut need no locked read-modify-write.
                 debug_assert!(d.load(Relaxed) <= cut + 1);
@@ -228,19 +228,19 @@ pub(super) fn post_cut() -> bool {
     CUT.load(Acquire) != EXECUTED.load(Acquire)
 }
 
-/// Heap offsets `[from, to)` (`from < to`): whether they may be written in
-/// place now. Under the feed's lock. Counted.
-pub(super) fn may(from: usize, to: usize) -> bool {
-    let Some(m) = MARKS.get() else { return false };
-    // P0: decided after a cut but before its execute, a write stamped
-    // `CUT + 1` would land ahead of that submission's GPU reads.
+/// Under the feed lock. Do not count the decision yet: allocation
+/// outside the lock may require a retry with a different verdict.
+pub(super) fn verdict(from: usize, to: usize) -> Verdict {
+    let Some(m) = MARKS.get() else { return Verdict::CopyPending };
+    // A write after a cut could land ahead of that submission's reads.
     if post_cut() {
-        COUNTS[4].fetch_add(1, Relaxed);
-        COUNTS[5].fetch_add((to - from) as u64, Relaxed);
-        return false;
+        return Verdict::InFlight;
     }
-    let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
-    let bytes = (to - from) as u64;
+    m.check(from, to, crate::host::finished(), CUT.load(Relaxed))
+}
+
+/// Only a successful staging snapshot counts as a queued fallback.
+pub(super) fn fallback(verdict: Verdict, bytes: u64) {
     match verdict {
         Verdict::InPlace => {}
         Verdict::CopyPending => {
@@ -252,7 +252,6 @@ pub(super) fn may(from: usize, to: usize) -> bool {
             COUNTS[5].fetch_add(bytes, Relaxed);
         }
     }
-    verdict == Verdict::InPlace
 }
 
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
