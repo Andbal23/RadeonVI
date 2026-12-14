@@ -1,5 +1,16 @@
 # Changelog
 
+## RadeonVI 0.7.8 (experimental)
+
+- **Flatter frame pacing with the fed heap written in place (`LARP_HEAP_DIRECT=1`), no change in what is drawn:**
+  - A write in place waiting for its turn, and a submission's cut waiting for the bytes of writes in place, used to fall back to 1 ms sleeps. A sleeping writer kept the writers behind it, and the cut behind them, waiting for the rest of its millisecond. Waiters now sleep on a condition variable and are woken by the store they wait for; 1 ms remains the longest a waiter goes without looking again. The order and the bytes of the writes are unchanged.
+  - Measured on an RX 6800 XT + Ryzen 7 5700X at 3440x1440, FSR 4.1.2, hardware ray tracing on. Headless heavy scene (~6500 draws): the submit thread's wait at the cut fell from 1.7-1.9 to 0.56-0.64 ms a frame. Driving, Performance upscaling, frame generation off, one 5-minute session each: 99th percentile frame interval 51.8 -> 43.9 ms, 95th 42.8 -> 38.7 ms, frames over 65 ms 8.0 -> 1.7 a minute. Average frame rate is unchanged within run-to-run noise (33.5 vs 32.5 FPS).
+- **`LARP_HEAP_DIRECT_STATS=1` (diagnostic, default off):** a second meter line that splits the fed heap's in-flight fallbacks (post-cut window against stripe marks), times the window and the cut's wait, and counts write-order waits. Registered in `pipeline::manifest::RUNTIME_ONLY`.
+- Tried and not shipped (no measurable frame-rate or pacing gain): 256 write-order buckets at 64 KiB (a regression), 1024 buckets at 1 KiB.
+- `README.md`: a platform support block (Linux, AMD Radeon RDNA 2/3/4, tested configuration, PortWatch Lab settings).
+
+640 GPU tests passed under Wine (`0 failed`, `19 ignored`). Not yet covered by a long session or by frame generation on; published as a pre-release for that reason.
+
 ## RadeonVI 0.7.7
 
 - **Break the `heapfeed` `FEED -> WRITE_ORDER` lock convoy (`LARP_HEAP_DIRECT=1`):**
