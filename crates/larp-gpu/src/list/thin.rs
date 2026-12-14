@@ -1038,6 +1038,53 @@ fn largest_first() -> bool {
     })
 }
 
+// Optional within-session crossover. Keep normal launches free of timers
+// and sample the policy once per submission, never halfway through a batch.
+fn experiment_block(seconds: u64, width: u64) -> Option<(u64, bool)> {
+    let block = seconds.checked_sub(48)?.checked_div(width)?;
+    let candidate = [false, true, true, false, true, false, false, true];
+    Some((block, candidate[(block % 8) as usize]))
+}
+
+fn submission_policy(now: std::time::Instant) -> (bool, bool) {
+    static AB: OnceLock<Option<(std::time::Instant, u64)>> = OnceLock::new();
+    let experiment = AB.get_or_init(|| {
+        let width = std::env::var("LARP_THIN_AB_SECONDS").ok()?.trim().parse::<u64>().ok()?;
+        (5..=120).contains(&width).then_some((now, width))
+    });
+    let Some(&(start, width)) = experiment.as_ref() else {
+        return (early_priority(), largest_first());
+    };
+    let Some((block, candidate)) = experiment_block(now.saturating_duration_since(start).as_secs(), width) else {
+        return (false, false);
+    };
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if LAST.load(Relaxed) <= block && LAST.fetch_max(block + 1, Relaxed) <= block {
+        tracing::info!(block, candidate, width, "deferred lists: scheduler experiment");
+    }
+    (candidate, candidate)
+}
+
+// Cache progress once. Equal-sized recordings keep submission order.
+// Most submissions only have a handful of recordings left at this point.
+fn order_pending(pending: &mut [Arc<Recording>]) {
+    let remaining = |r: &Arc<Recording>| {
+        std::cmp::Reverse(r.handed.load(Relaxed).saturating_sub(r.translated.load(Relaxed)))
+    };
+    let mut keys = [std::cmp::Reverse(0u64); 8];
+    if pending.len() > keys.len() {
+        pending.sort_by_cached_key(remaining);
+        return;
+    }
+    for i in 0..pending.len() {
+        let key = remaining(&pending[i]);
+        let at = keys[..i].partition_point(|&other| other <= key);
+        keys.copy_within(at..i, at + 1);
+        keys[at] = key;
+        pending[at..=i].rotate_right(1);
+    }
+}
+
 // Adapted from Tequila v0.2.0. Only reorder translation work, never the
 // submission slots. Cache each key once as workers advance during the sort.
 fn promote_pending(
@@ -1046,9 +1093,7 @@ fn promote_pending(
     by_size: bool,
 ) -> Option<Arc<Recording>> {
     if by_size && pending.len() > 1 {
-        pending.sort_by_cached_key(|r| {
-            std::cmp::Reverse(r.handed.load(Relaxed).saturating_sub(r.translated.load(Relaxed)))
-        });
+        order_pending(pending);
     }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
@@ -1081,6 +1126,7 @@ fn promote_pending(
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
+    let (early, largest) = submission_policy(thin_t0);
     let threshold = trace_us();
     let mut priority = None;
     let mut inline_us = 0u64;
@@ -1102,7 +1148,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
         let front = front(l);
         // Workers may take work while this loop closes the rest of the batch.
-        if early_priority() && let Some(r) = &front.recording && !r.done() {
+        if early && let Some(r) = &front.recording && !r.done() {
             priority.get_or_insert_with(Submission::begin);
             r.required.store(true, Release);
         }
@@ -1127,7 +1173,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             }
         };
         // Claim the first queued recording and leave the rest for workers.
-        if let Some(rec) = promote_pending(&mut pending, &READY, largest_first()) {
+        if let Some(rec) = promote_pending(&mut pending, &READY, largest) {
             run_inline(rec);
         }
         // Drain all remaining incomplete recordings: prefer stealing any
@@ -2063,6 +2109,33 @@ mod scheduler_tests {
         }
         front.thin.recording = None;
         assert_eq!(submitted(&[ptr, direct_ptr]), [direct_ptr]);
+    }
+
+    #[test]
+    fn experiment_balances_order_and_excludes_warmup() {
+        assert_eq!(experiment_block(47, 12), None);
+        assert_eq!(experiment_block(60, 0), None);
+        for (i, active) in [false, true, true, false, true, false, false, true, false].into_iter().enumerate() {
+            for offset in [0, 11] {
+                assert_eq!(experiment_block(48 + 12 * i as u64 + offset, 12), Some((i as u64, active)));
+            }
+        }
+    }
+
+    #[test]
+    fn pending_order_matches_stable_sort_across_inline_limit() {
+        for n in 0..=17 {
+            let mut items: Vec<_> = (0..n).map(|i| {
+                let r = job(false);
+                r.handed.store((i * 3) % 7, Relaxed);
+                r.translated.store(i % 3, Relaxed);
+                r
+            }).collect();
+            let mut expected = items.clone();
+            expected.sort_by_key(|r| std::cmp::Reverse(r.handed.load(Relaxed).saturating_sub(r.translated.load(Relaxed))));
+            order_pending(&mut items);
+            assert!(items.iter().zip(&expected).all(|(a, b)| Arc::ptr_eq(a, b)));
+        }
     }
 
     #[test]
