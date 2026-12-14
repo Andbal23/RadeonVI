@@ -1,5 +1,21 @@
 # Changelog
 
+## RadeonVI 0.7.6
+
+- Lower CPU overhead across command-list recording, descriptor staging, and upload hot paths (zero visual changes):
+  - Reuse per-thread refresh batches, drain refreshes directly into worker slots, sort short pending queues on the stack, and split pending command-list queues by graphics/compute.
+  - Add lock-free transient descriptor table reads, deduplicate `descriptor::words_for` / `shape_number` hashing with a TLS-first cache, and avoid double placed-descriptor normalization.
+  - Replace the `rep movsq`/`rep movsb` tail in `larp_read_in_place_avx2` with a 16-byte SSE + scalar tail while preserving VEH fault recovery.
+  - Hold transient copy buffers per batch (`Deferred::held_spans`) instead of per-draw `Arc<Shadow>` clones, skip double-clears on fresh pooled `HostList`/`State` objects, cache `execute_indirect` spans (1-entry MRU), precompute hot `HostPipeline`/`Stage` flags, batch draw/dispatch counters in TLS, and gate diagnostic-only `Instant::now()` timers in `heapfeed` and `framewaits`.
+  - Fix 5-second `LARP_SUBMIT_AHEAD` telemetry counter division (`report_frames`); keep `LARP_SUBMIT_AHEAD` opt-in (`0` by default) pending further pacing work.
+- PortWatch Lab & Linux UX polish:
+  - Add `--portwatch` flag to `scripts/run-linux.sh` (4K `3840x2160`, FSR Quality, RT on, no frame generation, `LARP_STREAM_THIN=off`) and preserve caller-set `LARP_*` overrides across `linux.env`.
+  - Seed fresh `settings.ini` with Series X defaults (`[picture]`, `upscaler_mode = quality`, `frame_generation = off`, `frame_rate = 60`, `upscaler_sharpening = 0.4`), align default `LARP_HDR_PAPER_WHITE` to `150`, and allow `--sdr` with `scripts/auto-bench.py --portwatch-evidence`.
+  - Add `LARP_GPU_PERF` to `pipeline::manifest::RUNTIME_ONLY` so toggling GPU power state never invalidates shader caches; bundle `scripts/get-runtimes-linux.sh` and `docs/ultrawide-rdna2-073.md` in release tarballs.
+  - Refresh `README.md` and `README-LINUX-AMD.md` with accurate card-budget math, RDNA 4 support, and PortWatch Lab quick-start instructions.
+
+635 GPU tests passed under Wine (`0 failed`, `19 ignored`).
+
 ## RadeonVI 0.7.5 (experimental)
 
 - Hold the Radeon card at its top power state while the game runs (`power_dpm_force_performance_level=high`, back to `auto` when it ends) through GameMode's helper, for members of the `gamemode` group. On an RX 6800 XT the same scene ran at 20 to 26 FPS on `auto` and a steady 28 FPS on `high` with frame generation, with the 1% low up from 15-18 to 22. `LARP_GPU_PERF=0` turns it off.
