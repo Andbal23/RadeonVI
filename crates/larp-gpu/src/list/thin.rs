@@ -184,9 +184,9 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    /// Pins span all chunks until CLOSE. Alternating pipeline and resource
+    /// binds can share a pin without changing the translated command stream.
+    recent_refs: [usize; 4],
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -210,13 +210,14 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if self.recent_refs.contains(&addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+        self.recent_refs.rotate_right(1);
+        self.recent_refs[0] = addr;
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -236,7 +237,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
+        self.recent_refs = [0; 4];
         let refs = std::mem::take(&mut self.refs);
         if !refs.is_empty() {
             release_refs(refs);
@@ -297,13 +298,13 @@ impl Front {
         }
         let fresh = take_word_buf();
         let words = std::mem::replace(&mut self.words, fresh);
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
+            if !self.refs.is_empty() {
+                // Keep the producer's allocation for the next chunk.
+                inner.refs.append(&mut self.refs);
             }
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = &mut inner.trace {
@@ -1086,13 +1087,17 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let mut sleep_us = 0u64;
     let mut inline_lists = 0usize;
     let mut waits = 0usize;
-    let mut out = Vec::with_capacity(lists.len());
-    let mut slots: Vec<Option<Arc<Recording>>> = Vec::with_capacity(lists.len());
-    let mut pending: Vec<Arc<Recording>> = Vec::new();
+    // One slot per output candidate. Keep already translated recordings
+    // alive until the output is built, independently of worker priority.
+    enum Slot {
+        Direct(This),
+        Deferred(Arc<Recording>),
+    }
+    let mut slots = smallvec::SmallVec::<[Slot; 16]>::with_capacity(lists.len());
+    let mut pending = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     for &l in lists {
         if !is_front(l) {
-            out.push(l);
-            slots.push(None);
+            slots.push(Slot::Direct(l));
             continue;
         }
         let front = front(l);
@@ -1107,8 +1112,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             if !recording.done() {
                 pending.push(recording.clone());
             }
-            out.push(std::ptr::null());
-            slots.push(Some(recording));
+            slots.push(Slot::Deferred(recording));
         }
     }
     let closed_us = if threshold != 0 { thin_t0.elapsed().as_micros() as u64 } else { 0 };
@@ -1164,7 +1168,8 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     }
     drop(priority);
     let last_done = if threshold != 0 && thin_t0.elapsed().as_micros() >= u128::from(threshold) {
-        slots.iter().flatten().filter_map(|r| {
+        slots.iter().filter_map(|slot| {
+            let Slot::Deferred(r) = slot else { return None };
             let t = *held(&r.inner).trace.as_deref()?;
             let finished = t.finished?;
             (finished >= thin_t0).then_some((finished, t, r.translated.load(Acquire)))
@@ -1172,11 +1177,11 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     } else {
         None
     };
-    let mut final_out = Vec::with_capacity(out.len());
-    for (i, slot) in slots.into_iter().enumerate() {
+    let mut final_out = Vec::with_capacity(slots.len());
+    for slot in slots {
         match slot {
-            None => final_out.push(out[i]),
-            Some(recording) => {
+            Slot::Direct(list) => final_out.push(list),
+            Slot::Deferred(recording) => {
                 let back = recording.back();
                 if !back.is_null() {
                     final_out.push(back);
@@ -2038,6 +2043,29 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn submitted_keeps_direct_slots_and_repeated_backs_across_inline_capacity() {
+        let direct = super::upload_tests::closed_list();
+        let direct_ptr: This = std::ptr::from_ref(&*direct).cast();
+        let back = super::upload_tests::closed_list();
+        let back_ptr: This = std::ptr::from_ref(&*back).cast();
+        let mut front = super::upload_tests::closed_list();
+        front.object = super::super::Object::new(&super::super::NEWER_THIN_FUNCTIONS);
+        let rec = job(false);
+        // Only publish the pointer. The fixture still owns the backing list.
+        rec.back_ptr.store(back_ptr as usize, Release);
+        rec.done.store(true, Release);
+        front.thin.recording = Some(rec);
+        let ptr: This = (&raw mut *front).cast_const().cast();
+        for n in [1, 8] {
+            let input = [direct_ptr, ptr, std::ptr::null(), ptr].repeat(n);
+            let expected = [direct_ptr, back_ptr, std::ptr::null(), back_ptr].repeat(n);
+            assert_eq!(submitted(&input), expected);
+        }
+        front.thin.recording = None;
+        assert_eq!(submitted(&[ptr, direct_ptr]), [direct_ptr]);
+    }
+
+    #[test]
     fn promotion_orders_only_pending_work_and_claims_each_recording_once() {
         let [small, big, tie, running, other] = std::array::from_fn(|_| job(false));
         small.handed.store(10, Release);
@@ -2602,6 +2630,23 @@ mod upload_tests {
         super::set_pipeline(this, dummy);
         assert_eq!(list.thin.refs.len(), 1);
 
+        let other_dropped = AtomicBool::new(false);
+        let other = Box::into_raw(Box::new(Dummy {
+            object: Object::new(&DUMMY_TABLE),
+            dropped: &other_dropped,
+        })).cast_const().cast::<Object>();
+        object::add_ref(other);
+        list.thin.retain(other);
+        // Keep this test off the worker queue. The earlier pins remain
+        // live even after hand-over and another bind of each pointer.
+        let rec = list.thin.recording.as_ref().unwrap();
+        super::held(&rec.inner).scheduled = true;
+        list.thin.hand_over();
+        list.thin.retain(dummy);
+        list.thin.retain(other);
+        assert!(list.thin.refs.is_empty());
+        assert_eq!(dummy_release(other), 1);
+
         // Simulate title releasing its own reference while the deferred recording is still live!
         assert_eq!(dummy_release(dummy), 1);
         assert!(!dropped.load(Ordering::SeqCst), "recording must keep COM object alive");
@@ -2609,5 +2654,7 @@ mod upload_tests {
         // Leaving/dropping the recording must release the pinned ref and free `Dummy`.
         list.thin.leave();
         assert!(dropped.load(Ordering::SeqCst), "pinned COM object must be released when recording ends");
+        assert!(other_dropped.load(Ordering::SeqCst));
+        assert_eq!(list.thin.recent_refs, [0; 4]);
     }
 }
