@@ -132,10 +132,12 @@ pub(crate) fn call(what: Call) -> Timed {
     if !(crate::cardzones::times() || calls_only()) || INSIDE.replace(true) {
         return Timed(None);
     }
-    match what {
-        Call::Present => PRESENT_AT.store(now(), Relaxed),
-        Call::Execute => happened(Then::Execute),
-        _ => {}
+    if crate::cardzones::times() {
+        match what {
+            Call::Present => PRESENT_AT.store(now(), Relaxed),
+            Call::Execute => happened(Then::Execute),
+            _ => {}
+        }
     }
     Timed(Some((what, Instant::now())))
 }

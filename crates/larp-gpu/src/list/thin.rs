@@ -522,8 +522,26 @@ fn trace_us() -> u64 {
 }
 
 
-/// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+/// Lists of ours no recording uses, partitioned by `compute` (`0` graphics, `1` compute).
+static BACKS: Mutex<[Vec<usize>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+const BACKS_MOST: usize = 256;
+
+#[inline]
+fn push_back_slot(backs: &mut [Vec<usize>; 2], compute: bool, back: usize, limit: usize) -> bool {
+    let bucket = &mut backs[usize::from(compute)];
+    if bucket.len() < limit {
+        bucket.push(back);
+        true
+    } else {
+        false
+    }
+}
+
+#[inline]
+fn take_back_slot(backs: &mut [Vec<usize>; 2], compute: bool) -> Option<usize> {
+    backs[usize::from(compute)].pop()
+}
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -862,10 +880,10 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
-            const BACKS_MOST: usize = 256;
+            let compute = compute_for(self.kind);
             let keep = {
                 let mut backs = held(&BACKS);
-                (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
+                push_back_slot(&mut backs, compute, inner.back, BACKS_MOST)
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
@@ -882,18 +900,12 @@ impl Drop for Recording {
 }
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
-/// One kept is taken only if its host list is of the type `kind`'s queue
-/// takes ([`compute_for`]).
+/// One kept is taken directly from the bucket for `compute_for(kind)`.
 fn back_list(kind: u32) -> This {
     let compute = compute_for(kind);
     let kept = {
         let mut backs = held(&BACKS);
-        let at = backs.iter().rposition(|&back| {
-            // SAFETY: a list of ours nobody uses.
-            let host = unsafe { &(*(back as *const List)).host };
-            host.as_ref().is_some_and(|host| host.compute == compute)
-        });
-        at.map(|at| backs.swap_remove(at))
+        take_back_slot(&mut backs, compute)
     };
     if let Some(back) = kept {
         // SAFETY: a list of ours nobody uses.
@@ -1038,40 +1050,6 @@ fn largest_first() -> bool {
     })
 }
 
-// Optional within-session crossover. Keep normal launches free of timers
-// and sample the policy once per submission, never halfway through a batch.
-fn experiment_block(seconds: u64, width: u64) -> Option<(u64, bool)> {
-    let block = seconds.checked_sub(48)?.checked_div(width)?;
-    let candidate = [false, true, true, false, true, false, false, true];
-    Some((block, candidate[(block % 8) as usize]))
-}
-
-fn submission_policy(now: std::time::Instant) -> (bool, bool) {
-    static AB: OnceLock<Option<(std::time::Instant, u64)>> = OnceLock::new();
-    static RECORDS: OnceLock<bool> = OnceLock::new();
-    let records = *RECORDS.get_or_init(|| std::env::var("LARP_RECORD_AB").is_ok_and(|v| v == "1"));
-    let experiment = AB.get_or_init(|| {
-        let width = std::env::var("LARP_THIN_AB_SECONDS").ok()?.trim().parse::<u64>().ok()?;
-        (5..=120).contains(&width).then_some((now, width))
-    });
-    let Some(&(start, width)) = experiment.as_ref() else {
-        return (early_priority(), largest_first());
-    };
-    let Some((block, candidate)) = experiment_block(now.saturating_duration_since(start).as_secs(), width) else {
-        return (false, false);
-    };
-    static LAST: AtomicU64 = AtomicU64::new(0);
-    if LAST.load(Relaxed) <= block && LAST.fetch_max(block + 1, Relaxed) <= block {
-        if records {
-            crate::descriptor::PREFETCH.store(candidate, Relaxed);
-            tracing::info!(block, candidate, width, "deferred lists: record prefetch experiment");
-        } else {
-            tracing::info!(block, candidate, width, "deferred lists: scheduler experiment");
-        }
-    }
-    if records { (false, false) } else { (candidate, candidate) }
-}
-
 // Cache progress once. Equal-sized recordings keep submission order.
 // Most submissions only have a handful of recordings left at this point.
 fn order_pending(pending: &mut [Arc<Recording>]) {
@@ -1133,7 +1111,7 @@ fn promote_pending(
 /// the batch before ever sleeping on a condvar.
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
     let thin_t0 = std::time::Instant::now();
-    let (early, largest) = submission_policy(thin_t0);
+    let (early, largest) = (early_priority(), largest_first());
     let threshold = trace_us();
     let mut priority = None;
     let mut inline_us = 0u64;
@@ -2120,14 +2098,18 @@ mod scheduler_tests {
     }
 
     #[test]
-    fn experiment_balances_order_and_excludes_warmup() {
-        assert_eq!(experiment_block(47, 12), None);
-        assert_eq!(experiment_block(60, 0), None);
-        for (i, active) in [false, true, true, false, true, false, false, true, false].into_iter().enumerate() {
-            for offset in [0, 11] {
-                assert_eq!(experiment_block(48 + 12 * i as u64 + offset, 12), Some((i as u64, active)));
-            }
-        }
+    fn backs_separate_graphics_and_compute_pools_without_cross_contamination() {
+        let mut backs: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
+        assert!(push_back_slot(&mut backs, false, 0x100, 2));
+        assert!(push_back_slot(&mut backs, false, 0x200, 2));
+        assert!(!push_back_slot(&mut backs, false, 0x300, 2));
+        assert!(push_back_slot(&mut backs, true, 0x400, 2));
+
+        assert_eq!(take_back_slot(&mut backs, true), Some(0x400));
+        assert_eq!(take_back_slot(&mut backs, true), None);
+        assert_eq!(take_back_slot(&mut backs, false), Some(0x200));
+        assert_eq!(take_back_slot(&mut backs, false), Some(0x100));
+        assert_eq!(take_back_slot(&mut backs, false), None);
     }
 
     #[test]

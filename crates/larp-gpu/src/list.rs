@@ -2458,8 +2458,52 @@ mod state {
     }
 }
 
+const COUNT_BATCH: u64 = 64;
+
+struct CountBatch {
+    draws: std::cell::Cell<u64>,
+    dispatches: std::cell::Cell<u64>,
+}
+
+impl CountBatch {
+    fn flush(&self) {
+        let draws = self.draws.replace(0);
+        if draws != 0 {
+            DRAWS.fetch_add(draws, std::sync::atomic::Ordering::Relaxed);
+        }
+        let dispatches = self.dispatches.replace(0);
+        if dispatches != 0 {
+            DISPATCHES.fetch_add(dispatches, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for CountBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+thread_local! {
+    static LOCAL_COUNTS: CountBatch = const {
+        CountBatch {
+            draws: std::cell::Cell::new(0),
+            dispatches: std::cell::Cell::new(0),
+        }
+    };
+}
+
+#[inline]
 fn count_draw() {
-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LOCAL_COUNTS.with(|c| {
+        let n = c.draws.get() + 1;
+        if n >= COUNT_BATCH {
+            c.draws.set(0);
+            DRAWS.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            c.draws.set(n);
+        }
+    });
     crate::framewaits::happened(crate::framewaits::Then::Draw);
 }
 
@@ -2543,8 +2587,17 @@ pub(crate) fn take_indirect() -> u64 {
     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[inline]
 fn count_dispatch() {
-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    LOCAL_COUNTS.with(|c| {
+        let n = c.dispatches.get() + 1;
+        if n >= COUNT_BATCH {
+            c.dispatches.set(0);
+            DISPATCHES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            c.dispatches.set(n);
+        }
+    });
 }
 static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2553,6 +2606,7 @@ static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// recorded since the last call.
 pub(crate) fn take_counts() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    LOCAL_COUNTS.with(CountBatch::flush);
     (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
 }
 
@@ -2995,3 +3049,55 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod count_tests {
+    use std::sync::Mutex;
+
+    use super::{COUNT_BATCH, DISPATCHES, DRAWS, count_dispatch, count_draw, take_counts};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn batched_draw_and_dispatch_counts_flush_at_threshold_and_on_take() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _ = take_counts();
+
+        for _ in 0..5 {
+            count_draw();
+        }
+        for _ in 0..3 {
+            count_dispatch();
+        }
+        // Below COUNT_BATCH, global atomics have not been incremented yet.
+        assert_eq!(DRAWS.load(Relaxed), 0);
+        assert_eq!(DISPATCHES.load(Relaxed), 0);
+
+        // take_counts flushes the current thread's partial batch.
+        assert_eq!(take_counts(), (5, 3));
+        assert_eq!(take_counts(), (0, 0));
+
+        // Reaching COUNT_BATCH flushes immediately to the global atomics.
+        for _ in 0..COUNT_BATCH {
+            count_draw();
+            count_dispatch();
+        }
+        assert_eq!(DRAWS.load(Relaxed), COUNT_BATCH);
+        assert_eq!(DISPATCHES.load(Relaxed), COUNT_BATCH);
+        assert_eq!(take_counts(), (COUNT_BATCH, COUNT_BATCH));
+
+        // Thread exit flushes remaining sub-batch counts via Drop.
+        std::thread::spawn(|| {
+            for _ in 0..7 {
+                count_draw();
+            }
+            for _ in 0..2 {
+                count_dispatch();
+            }
+        })
+        .join()
+        .unwrap();
+        assert_eq!(take_counts(), (7, 2));
+    }
+}

@@ -2629,6 +2629,10 @@ pub(crate) struct HostList {
     /// A logically closed title recording whose worker left the native list
     /// open. Only the submitter can append commands after that handoff.
     pending_close: std::sync::atomic::AtomicBool,
+    /// Set at the end of `clear()` (and on a freshly created closed list),
+    /// cleared when `open_side(LEASE_LIST, ...)` opens the list for recording.
+    /// Allows `reset()` on an already-released clean list to skip a redundant `clear()`.
+    clean: std::sync::atomic::AtomicBool,
     /// Bitmask of optional mutex-protected fields touched since the last clear
     /// (`DIRTY_*`), so `clear()` and submission scans skip untouched mutexes.
     dirty: std::sync::atomic::AtomicU16,
@@ -4418,6 +4422,9 @@ struct Deferred {
     /// Host copies whose card buffer is the layer's that the list's commands
     /// read or write, each once, by pointer ([`HostList::hold_copy`]).
     copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// Batched slices of plain-held host copies from `Picks` (`HostList::hold_copy_batch`),
+    /// held in O(1) per frame without per-copy map insertions or `Arc` churn.
+    held_spans: Vec<std::sync::Arc<[std::sync::Arc<crate::shadow::Shadow>]>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -4473,11 +4480,10 @@ struct Deferred {
     ends_at_write: bool,
 }
 
-/// Batched handle for deferring multiple buffer refreshes / owned holds under one
+/// Batched handle for deferring multiple buffer refreshes under one
 /// [`HostList::deferred`] lock acquisition.
 pub(crate) struct DeferredRefreshBatch<'a> {
     deferred: &'a mut Deferred,
-    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
 }
 
 impl DeferredRefreshBatch<'_> {
@@ -4489,31 +4495,6 @@ impl DeferredRefreshBatch<'_> {
         if self.deferred.refreshed.insert(key) {
             self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
         }
-    }
-
-    #[inline]
-    pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
-        let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[held_lately_slot(copy)];
-        if lately.load(Ordering::Relaxed) == copy {
-            #[cfg(feature = "diagnostics")]
-            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
-            return;
-        }
-        let first = match self.deferred.copies_held.entry(copy) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(shadow.clone());
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        lately.store(copy, Ordering::Relaxed);
-        #[cfg(feature = "diagnostics")]
-        {
-            use crate::descriptor::host::drawstat;
-            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
-        }
-        let _ = first;
     }
 }
 
@@ -4540,6 +4521,7 @@ impl Deferred {
             kept,
             kept_ids,
             copies_held,
+            held_spans,
             held,
             refreshed,
             textures,
@@ -4567,6 +4549,7 @@ impl Deferred {
         kept.reuse();
         kept_ids.reuse();
         copies_held.reuse();
+        held_spans.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -5261,6 +5244,11 @@ impl Touch {
                 }
                 for &key in deferred.copies_held.keys() {
                     t.held.insert(key);
+                }
+                for batch in &deferred.held_spans {
+                    for s in batch.iter() {
+                        t.held.insert(Arc::as_ptr(s) as usize);
+                    }
                 }
             }
             if list.has_dirty(DIRTY_CARD_DECLARED) {
@@ -7832,6 +7820,7 @@ impl Host {
                 synced_twin: Mutex::new(None),
                 barrier_batches: Mutex::default(),
                 pending_close: std::sync::atomic::AtomicBool::new(false),
+                clean: std::sync::atomic::AtomicBool::new(!open),
                 dirty: std::sync::atomic::AtomicU16::new(0),
                 _alive: Counted::new(),
                 queries: crate::query::OnList::default(),
@@ -12251,6 +12240,11 @@ impl Drop for HostList {
     }
 }
 
+#[inline]
+fn reset_needs_clear(pending_close: bool, clean: &std::sync::atomic::AtomicBool) -> bool {
+    pending_close || !clean.load(Ordering::Relaxed)
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -12417,8 +12411,11 @@ impl HostList {
     pub(crate) fn reset(&self) {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
+        let should_clear = reset_needs_clear(self.pending_close(), &self.clean);
         self.finish_pending_close();
-        self.clear();
+        if should_clear {
+            self.clear();
+        }
         self.open();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
@@ -12461,6 +12458,9 @@ impl HostList {
         let kind = if self.compute { crate::allocators::COMPUTE } else { crate::allocators::DIRECT };
         let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
+        if side == LEASE_LIST {
+            self.clean.store(false, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -12551,6 +12551,7 @@ impl HostList {
             // scratch memory any more, and the next list to ask takes it.
             give_chunks(&mut scratch.chunks);
         }
+        self.clean.store(true, Ordering::Relaxed);
     }
 
     /// A command of the title's about to be recorded uses title texture
@@ -13101,6 +13102,7 @@ impl HostList {
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
+                && deferred.held_spans.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -13339,7 +13341,7 @@ impl HostList {
     /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
     pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
         let mut deferred = self.deferred();
-        let mut batch = DeferredRefreshBatch { deferred: &mut deferred, held_lately: &self.held_lately };
+        let mut batch = DeferredRefreshBatch { deferred: &mut deferred };
         f(&mut batch);
     }
 
@@ -13827,10 +13829,25 @@ impl HostList {
         first
     }
 
+    /// Holds an entire pre-partitioned slice of plain-held host copies for the
+    /// duration of this list in O(1) (`Arc::clone` of the slice).
+    pub(crate) fn hold_copy_batch(&self, spans: &std::sync::Arc<[std::sync::Arc<crate::shadow::Shadow>]>) {
+        if spans.is_empty() {
+            return;
+        }
+        self.deferred().held_spans.push(std::sync::Arc::clone(spans));
+    }
+
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        let target = std::sync::Arc::as_ptr(shadow) as usize;
+        let deferred = self.deferred();
+        deferred.copies_held.contains_key(&target)
+            || deferred
+                .held_spans
+                .iter()
+                .any(|batch| batch.iter().any(|s| std::sync::Arc::as_ptr(s) as usize == target))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -18374,6 +18391,35 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn clone_step_shadow_returns_none_for_out_of_bounds() {
         assert!(clone_step_shadow(&[], 0, 0).is_none());
+    }
+
+    #[test]
+    fn host_list_clean_flag_transitions_skip_double_clear_only_when_released_and_closed() {
+        use std::sync::atomic::AtomicBool;
+        // Fresh closed list: clean=true, pending_close=false -> reset skips clear.
+        let clean = AtomicBool::new(true);
+        assert!(!reset_needs_clear(false, &clean));
+
+        // open_side clears `clean` -> reset must clear.
+        clean.store(false, Ordering::Relaxed);
+        assert!(reset_needs_clear(false, &clean));
+
+        // release -> clear sets `clean = true` -> subsequent reset skips clear.
+        clean.store(true, Ordering::Relaxed);
+        assert!(!reset_needs_clear(false, &clean));
+
+        // Pending close always forces clear even if clean were somehow true.
+        assert!(reset_needs_clear(true, &clean));
+    }
+
+    #[test]
+    fn deferred_clear_empties_held_spans() {
+        let mut deferred = Deferred::default();
+        let batch: std::sync::Arc<[std::sync::Arc<crate::shadow::Shadow>]> = std::sync::Arc::from([]);
+        deferred.held_spans.push(batch);
+        assert!(!deferred.held_spans.is_empty());
+        deferred.clear();
+        assert!(deferred.held_spans.is_empty());
     }
 }
 

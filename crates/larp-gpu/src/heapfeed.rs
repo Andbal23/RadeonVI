@@ -2194,9 +2194,10 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut refused = false;
     // `LARP_HEAP_DIRECT`: ranges taken for writing in place, written once the lock is let go.
     let mut in_place = DirectWrites::new();
+    let time_hold = crate::host::log_uploads() || tracing::enabled!(tracing::Level::DEBUG);
     loop {
         let mut feed = feed();
-        let held = std::time::Instant::now();
+        let held = time_hold.then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
             drop(made);
@@ -2246,9 +2247,11 @@ pub fn written(address: usize, len: usize, event: Event) {
             Some((direct::write_order(), direct::writing(in_place.len())))
         };
         drop(feed);
-        let micros = held.elapsed().as_micros() as u64;
-        if micros != 0 {
-            count(HELD_US, micros);
+        if let Some(held) = held {
+            let micros = held.elapsed().as_micros() as u64;
+            if micros != 0 {
+                count(HELD_US, micros);
+            }
         }
         // `LARP_HEAP_DIRECT`: the bytes taken in place, with no feed lock
         // held but serialized against each other in announcement order.
