@@ -1,5 +1,15 @@
 # Changelog
 
+## RadeonVI 0.7.5 (experimental)
+
+- Hold the Radeon card at its top power state while the game runs (`power_dpm_force_performance_level=high`, back to `auto` when it ends) through GameMode's helper, for members of the `gamemode` group. On an RX 6800 XT the same scene ran at 20 to 26 FPS on `auto` and a steady 28 FPS on `high` with frame generation, with the 1% low up from 15-18 to 22. `LARP_GPU_PERF=0` turns it off.
+- Pace FSR frame generation from the first Present, show the newest generated picture when the pacer wakes late and never skip the title's own, and present at interval 0. From rubenkoch-rgb/vodkamodka (hodenbaer, VGLALALA; adapted there from Project ReVIve). No frame rate change measured on the test machine, where pacing was already even.
+- Reuse the fed heap's staging arenas for frame-sized snapshots and count a ReBAR fallback once. Pending heap copies fell from 24.2 to 12.0 MB a frame; no frame rate change measured.
+- `LARP_LOG_PRESENT_US=1` also reports the steps between shown pictures and the share of time the title's threads wait on their own fences. `RADEONVI_FLIGHT_LISTS` (256 to 1024) sets the in-flight list limit for trials; the default is unchanged, as 512 gave no gain.
+- Checked and not adopted, as none beat the defaults: `WINENTSYNC=1`, the sched_ext schedulers `scx_lavd` and `scx_bpfland`, and other Proton builds. Figures are in README-LINUX-AMD.md.
+
+618 GPU tests passed under Wine. Measured on one machine (RX 6800 XT, RADV 26.3.2, GE-Proton11-18). Captured frames from this build showed no visible faults, but they were not compared pixel for pixel with 0.7.4.
+
 ## RadeonVI 0.7.4
 
 - Switch launcher-selected FSR modes from F10 → Picture → Upscaler mode at the next render reset. Manual scale overrides stay locked.

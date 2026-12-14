@@ -66,6 +66,8 @@ A separate Wave 2 evidence run recorded **2,729 MangoHud frames over 70.28 secon
 
 Single-run tuning checks kept the existing defaults. `RADV_EXPERIMENTAL=transfer_queue`, `radv_disable_dcc_stores=false`, and `no_staggered_submit` recorded 39.01, 39.68, and 39.05 avg FPS respectively, with lower 0.1% low estimates than Wave 2. `LARP_OPT_FEED_UNLOCKED=1` recorded 37.24 avg FPS and increased mean CPU preparation time from 4.09 to 10.46 ms.
 
+Further checks on 2026-12-14 (RX 6800 XT, Ryzen 7 5700X, kernel 7.3 zen, 1440p to 4K FSR Quality, hardware ray tracing, no frame generation, card held at `high`) also kept the defaults. The test save loads in one of three load states (about 2300, 3400 or 5300 draws a frame), so only runs in the same state are compared. At about 5300 draws the default ran at 25.1 avg FPS; `WINENTSYNC=1` at 25.2 and 24.6; the sched_ext schedulers `scx_lavd --performance` at 25.1 and 24.9 and `scx_bpfland` at 24.9. At about 2300 draws the default ran at 31.3; `WINENTSYNC=1` at 29.4 and 29.6; `scx_bpfland` at 30.3. Proton-CachyOS 11.0-20261203 (nightly) matched GE-Proton11-18, which carries the same vkd3d-proton; Proton Experimental and Proton-CachyOS 11.0-20260601 did not start the title. No scheduler, sync mode or other Proton build is recommended over the defaults.
+
 ---
 
 ## RDNA 2 graphics and performance changes
