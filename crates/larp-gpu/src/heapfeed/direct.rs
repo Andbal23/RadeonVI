@@ -58,7 +58,8 @@ use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Orderin
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0. 1 KiB cuts false-sharing CopyPending cascades on
 /// small ~128-byte ranges in dense scenes (~2.8 MiB of packed marks for a
-/// 174 MiB heap, fitting `copy` and `direct` in one cache line).
+/// 174 MiB heap, fitting `copy` and `direct` in one cache line). The order of
+/// the writes themselves is kept by coarser pieces ([`ORDER_SPAN`]).
 const SPAN: usize = 1 << 10;
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
@@ -202,18 +203,67 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Number of independent write-order buckets (matches `u64` bitmask width).
+/// Number of independent write-order buckets ([`OrderMask`]'s width).
 const WRITE_BUCKETS: usize = 64;
+
+/// Bytes of heap one write-order bucket stands for before the buckets wrap:
+/// a mark's [`SPAN`]. Measured on the heavy scene (`LARP_HEAP_DIRECT_STATS=1`,
+/// 2026-12-14): writes in place crowd together, so coarser pieces (64 KiB,
+/// 256 buckets) made six times as many of them wait for one another and cost
+/// a quarter of the frame rate; 1024 buckets at this size cut the waits by a
+/// quarter with no change in frame rate that one run each could show. Left
+/// as it was.
+const ORDER_SPAN: usize = SPAN;
+
+/// The write-order buckets a batch of writes in place touches.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(super) struct OrderMask([u64; WRITE_BUCKETS / 64]);
+
+impl OrderMask {
+    const ALL: OrderMask = OrderMask([u64::MAX; WRITE_BUCKETS / 64]);
+
+    /// Adds the buckets of heap-relative bytes `[from, to)`.
+    #[inline]
+    pub(super) fn add(&mut self, from: usize, to: usize) {
+        if from >= to {
+            return;
+        }
+        let first = from / ORDER_SPAN;
+        let last = (to - 1) / ORDER_SPAN;
+        if last - first >= WRITE_BUCKETS - 1 {
+            *self = Self::ALL;
+            return;
+        }
+        for piece in first..=last {
+            let bucket = piece & (WRITE_BUCKETS - 1);
+            self.0[bucket / 64] |= 1u64 << (bucket % 64);
+        }
+    }
+
+    /// The buckets, lowest first.
+    fn buckets(self) -> impl Iterator<Item = usize> {
+        self.0.into_iter().enumerate().flat_map(|(word, mut bits)| {
+            std::iter::from_fn(move || {
+                (bits != 0).then(|| {
+                    let bit = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    word * 64 + bit
+                })
+            })
+        })
+    }
+}
 
 /// One cache-line-aligned ticket bucket for serializing overlapping card-buffer
 /// writes without blocking inside the feed lock (`FEED -> WRITE_ORDER` convoy).
 ///
 /// Tickets are reserved non-blockingly while `FEED` is held, establishing a
 /// strict global total order across all touched buckets (Wait-for graph is a
-/// DAG, so multi-bucket reservations cannot deadlock). Disjoint ranges copy to
-/// GPU_UPLOAD memory in parallel; overlapping ranges share at least one
-/// `SPAN`-byte stripe and therefore wait on the common bucket's `done` counter
-/// until the earlier writer has drained its WC stores (`SFENCE`).
+/// DAG, so multi-bucket reservations cannot deadlock). Ranges in different
+/// buckets copy to GPU_UPLOAD memory in parallel; overlapping ranges share at
+/// least one [`ORDER_SPAN`] piece and therefore wait on the common bucket's
+/// `done` counter until the earlier writer has drained its WC stores
+/// (`SFENCE`).
 #[repr(align(64))]
 struct WriteBucket {
     next: AtomicU64,
@@ -228,26 +278,10 @@ impl WriteBucket {
 
 static WRITE_ORDER_BUCKETS: [WriteBucket; WRITE_BUCKETS] = [const { WriteBucket::new() }; WRITE_BUCKETS];
 
-/// Bitmask of write-order buckets touched by heap-relative bytes `[from, to)`.
-#[inline]
-pub(super) fn bucket_mask(from: usize, to: usize) -> u64 {
-    if from >= to {
-        return 0;
-    }
-    let first = from / SPAN;
-    let last = (to - 1) / SPAN;
-    if last - first >= WRITE_BUCKETS - 1 {
-        return u64::MAX;
-    }
-    let count = last - first + 1;
-    let bits = (1u64 << count) - 1;
-    bits.rotate_left((first & (WRITE_BUCKETS - 1)) as u32)
-}
-
 /// Ticket reservations for one in-place write batch. Reserved non-blockingly
 /// under `FEED`, waited on and released outside `FEED`.
 pub(super) struct WriteTickets {
-    tickets: smallvec::SmallVec<[(u8, u64); 4]>,
+    tickets: smallvec::SmallVec<[(u16, u64); 4]>,
     waited: bool,
     released: bool,
 }
@@ -264,6 +298,8 @@ impl WriteTickets {
             if done.load(Acquire) == ticket {
                 continue;
             }
+            let began = stats().then(stat_now);
+            let (mut yielded, mut slept) = (false, false);
             let mut spins = 0u32;
             while done.load(Acquire) != ticket {
                 if spins < 2_000 {
@@ -271,10 +307,20 @@ impl WriteTickets {
                     std::hint::spin_loop();
                 } else if spins < 2_256 {
                     spins += 1;
+                    yielded = true;
                     std::thread::yield_now();
                 } else {
+                    slept = true;
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
+            }
+            if let Some(began) = began {
+                let ns = stat_now() - began;
+                STATS[S_TURN_WAITS].fetch_add(1, Relaxed);
+                STATS[S_TURN_NS].fetch_add(ns, Relaxed);
+                STATS[S_TURN_MAX].fetch_max(ns, Relaxed);
+                STATS[S_TURN_YIELDED].fetch_add(yielded as u64, Relaxed);
+                STATS[S_TURN_SLEPT].fetch_add(slept as u64, Relaxed);
             }
         }
         self.waited = true;
@@ -311,6 +357,40 @@ static WRITING: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// mark (copy pending, submission in flight) and bytes; since the last line.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+/// `LARP_HEAP_DIRECT_STATS=1` (diagnostic, default off): the meter's second
+/// line. Why an announcement was queued for a submission in flight (the
+/// post-cut window against a stripe's mark), how long the window stays open
+/// and where (the cut's wait for the bytes of writes in place), and how
+/// often a write in place waited for its turn. Read once.
+pub(super) fn stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_HEAP_DIRECT_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+const S_POST_CUT: usize = 0;
+const S_WINDOWS: usize = 1;
+const S_WINDOW_NS: usize = 2;
+const S_WINDOW_MAX: usize = 3;
+const S_CUT_WAIT_NS: usize = 4;
+const S_CUT_WAIT_MAX: usize = 5;
+const S_CUT_YIELDED: usize = 6;
+const S_CUT_SLEPT: usize = 7;
+const S_TURN_WAITS: usize = 8;
+const S_TURN_NS: usize = 9;
+const S_TURN_YIELDED: usize = 10;
+const S_TURN_SLEPT: usize = 11;
+const S_ALL_BUCKETS: usize = 12;
+const S_TURN_MAX: usize = 13;
+const S_POST_CUT_BYTES: usize = 14;
+static STATS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+/// When the newest cut began, in nanoseconds of [`stat_now`] (0: none open).
+static CUT_AT: AtomicU64 = AtomicU64::new(0);
+
+fn stat_now() -> u64 {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64 + 1
+}
+
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
 pub(super) fn in_use() -> bool {
@@ -335,6 +415,10 @@ pub(super) fn verdict(from: usize, to: usize) -> Verdict {
     let Some(m) = MARKS.get() else { return Verdict::CopyPending };
     // A write after a cut could land ahead of that submission's reads.
     if post_cut() {
+        if stats() {
+            STATS[S_POST_CUT].fetch_add(1, Relaxed);
+            STATS[S_POST_CUT_BYTES].fetch_add((to - from) as u64, Relaxed);
+        }
         return Verdict::InFlight;
     }
     m.check(from, to, crate::host::finished(), CUT.load(Relaxed))
@@ -428,6 +512,9 @@ pub(super) fn finish_write(mut tickets: WriteTickets, epoch: u64, n: usize) {
 /// is first seen by the next one. The epoch whose writes the cut waits for
 /// ([`wait_written`]).
 pub(super) fn cut_locked(number: u64) -> u64 {
+    if stats() {
+        CUT_AT.store(stat_now(), Relaxed);
+    }
     CUT.fetch_max(number, Relaxed);
     EPOCH.fetch_add(1, Relaxed)
 }
@@ -443,6 +530,15 @@ pub(super) fn cut_now() -> u64 {
 /// `Host::submit`); `fetch_max` so a stale fire can never move it back.
 pub(super) fn executed(number: u64) {
     EXECUTED.fetch_max(number, Relaxed);
+    if stats() {
+        let at = CUT_AT.swap(0, Relaxed);
+        if at != 0 {
+            let ns = stat_now() - at;
+            STATS[S_WINDOWS].fetch_add(1, Relaxed);
+            STATS[S_WINDOW_NS].fetch_add(ns, Relaxed);
+            STATS[S_WINDOW_MAX].fetch_max(ns, Relaxed);
+        }
+    }
 }
 
 /// The cut's second epoch bump, for object-direct closes: call while holding
@@ -455,16 +551,17 @@ pub(super) fn bump_epoch_locked() -> u64 {
 }
 
 /// Reserves non-blocking per-bucket tickets for an in-place write batch whose
-/// heap-relative bytes cover `mask` ([`bucket_mask`]). Must be called while
+/// heap-relative bytes cover `mask` ([`OrderMask::add`]). Must be called while
 /// the feed's lock is held so ticket order matches decision order without ever
 /// blocking inside the feed lock.
-pub(super) fn reserve_write_order(mut mask: u64) -> WriteTickets {
+pub(super) fn reserve_write_order(mask: OrderMask) -> WriteTickets {
     let mut tickets = smallvec::SmallVec::new();
-    while mask != 0 {
-        let bucket = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
+    if mask == OrderMask::ALL && stats() {
+        STATS[S_ALL_BUCKETS].fetch_add(1, Relaxed);
+    }
+    for bucket in mask.buckets() {
         let ticket = WRITE_ORDER_BUCKETS[bucket].next.fetch_add(1, Relaxed);
-        tickets.push((bucket as u8, ticket));
+        tickets.push((bucket as u16, ticket));
     }
     WriteTickets { tickets, waited: false, released: false }
 }
@@ -475,9 +572,25 @@ pub(super) fn reserve_write_order(mut mask: u64) -> WriteTickets {
 /// not held.
 pub(super) fn wait_written(epoch: u64) {
     let writing = &WRITING[(epoch & 1) as usize];
+    if writing.load(Acquire) == 0 {
+        return;
+    }
+    let began = stats().then(stat_now);
+    let (yielded, slept) = wait_written_slow(writing);
+    if let Some(began) = began {
+        let ns = stat_now() - began;
+        STATS[S_CUT_WAIT_NS].fetch_add(ns, Relaxed);
+        STATS[S_CUT_WAIT_MAX].fetch_max(ns, Relaxed);
+        STATS[S_CUT_YIELDED].fetch_add(yielded as u64, Relaxed);
+        STATS[S_CUT_SLEPT].fetch_add(slept as u64, Relaxed);
+    }
+}
+
+/// [`wait_written`] past its first look; whether it yielded and slept.
+fn wait_written_slow(writing: &AtomicU64) -> (bool, bool) {
     for _ in 0..2_000 {
         if writing.load(Acquire) == 0 {
-            return;
+            return (false, false);
         }
         std::hint::spin_loop();
     }
@@ -490,6 +603,7 @@ pub(super) fn wait_written(epoch: u64) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     }
+    (true, yields >= 256)
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
@@ -511,6 +625,32 @@ pub(super) fn line(frames: f64) {
         c[5] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+    if stats() {
+        let s: [u64; 15] = std::array::from_fn(|i| STATS[i].swap(0, Relaxed));
+        let ms = |ns: u64| ns as f64 / 1e6;
+        tracing::info!(
+            "the fed graphics heap, why queued and what waited (LARP_HEAP_DIRECT_STATS=1) per frame: \
+             in_flight_by_window={:.1} ({:.3} MB) in_flight_by_stripe={:.1}; windows={:.2} window_ms={:.3} window_max_ms={:.3}; \
+             cut_wait_ms={:.3} cut_wait_max_ms={:.3} cut_yielded={:.2} cut_slept={:.2}; \
+             turn_waits={:.1} turn_wait_ms={:.3} turn_wait_max_ms={:.3} turn_yielded={:.2} turn_slept={:.2} all_buckets={:.1}",
+            s[S_POST_CUT] as f64 / frames,
+            s[S_POST_CUT_BYTES] as f64 / 1e6 / frames,
+            c[4].saturating_sub(s[S_POST_CUT]) as f64 / frames,
+            s[S_WINDOWS] as f64 / frames,
+            ms(s[S_WINDOW_NS]) / frames,
+            ms(s[S_WINDOW_MAX]),
+            ms(s[S_CUT_WAIT_NS]) / frames,
+            ms(s[S_CUT_WAIT_MAX]),
+            s[S_CUT_YIELDED] as f64 / frames,
+            s[S_CUT_SLEPT] as f64 / frames,
+            s[S_TURN_WAITS] as f64 / frames,
+            ms(s[S_TURN_NS]) / frames,
+            ms(s[S_TURN_MAX]),
+            s[S_TURN_YIELDED] as f64 / frames,
+            s[S_TURN_SLEPT] as f64 / frames,
+            s[S_ALL_BUCKETS] as f64 / frames,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -686,22 +826,66 @@ mod tests {
         assert!(!super::post_cut());
     }
 
+    fn order(from: usize, to: usize) -> super::OrderMask {
+        let mut m = super::OrderMask::default();
+        m.add(from, to);
+        m
+    }
+
+    fn of(buckets: &[usize]) -> super::OrderMask {
+        let mut m = super::OrderMask::default();
+        for &b in buckets {
+            m.0[b / 64] |= 1u64 << (b % 64);
+        }
+        m
+    }
+
     #[test]
-    fn bucket_mask_covers_exact_stripes_and_saturates_wide_ranges() {
-        assert_eq!(super::bucket_mask(100, 100), 0);
-        assert_eq!(super::bucket_mask(0, 1), 1u64);
-        assert_eq!(super::bucket_mask(0, SPAN), 1u64);
-        assert_eq!(super::bucket_mask(SPAN - 1, SPAN + 1), 0b11u64);
-        // Wrap-around from bucket 63 to bucket 0.
-        let wrap = super::bucket_mask(63 * SPAN + 10, 64 * SPAN + 10);
-        assert_eq!(wrap, (1u64 << 63) | 1u64);
-        // 63 stripes (63 bits set, 1 clear).
-        let almost = super::bucket_mask(5 * SPAN, 68 * SPAN);
-        assert_eq!(almost.count_ones(), 63);
-        assert_eq!(almost & (1u64 << 4), 0);
-        // 64+ stripes saturate cleanly to all buckets.
-        assert_eq!(super::bucket_mask(0, 64 * SPAN), u64::MAX);
-        assert_eq!(super::bucket_mask(17 * SPAN, 200 * SPAN), u64::MAX);
+    fn order_mask_covers_exact_pieces_and_saturates_wide_ranges() {
+        use super::{ORDER_SPAN, OrderMask, WRITE_BUCKETS};
+        assert_eq!(order(100, 100), OrderMask::default());
+        assert_eq!(order(0, 1), of(&[0]));
+        assert_eq!(order(0, ORDER_SPAN), of(&[0]));
+        assert_eq!(order(ORDER_SPAN - 1, ORDER_SPAN + 1), of(&[0, 1]));
+        // Wrap-around from the last bucket to bucket 0.
+        let last = WRITE_BUCKETS - 1;
+        assert_eq!(order(last * ORDER_SPAN + 10, WRITE_BUCKETS * ORDER_SPAN + 10), of(&[last, 0]));
+        // One piece short of them all: every bucket but one.
+        let almost = order(5 * ORDER_SPAN, (WRITE_BUCKETS + 4) * ORDER_SPAN);
+        assert_eq!(almost.buckets().count(), WRITE_BUCKETS - 1);
+        assert!(almost.buckets().all(|b| b != 4));
+        // As many pieces as buckets, or more: all of them.
+        assert_eq!(order(0, WRITE_BUCKETS * ORDER_SPAN), OrderMask::ALL);
+        assert_eq!(order(17 * ORDER_SPAN, 3000 * ORDER_SPAN), OrderMask::ALL);
+        assert_eq!(OrderMask::ALL.buckets().count(), WRITE_BUCKETS);
+        // A batch's ranges add up, and the buckets come lowest first.
+        let mut batch = order(3 * ORDER_SPAN, 3 * ORDER_SPAN + 8);
+        batch.add(40 * ORDER_SPAN, 41 * ORDER_SPAN + 1);
+        assert_eq!(batch.buckets().collect::<Vec<_>>(), [3, 40, 41]);
+    }
+
+    #[test]
+    fn overlapping_writes_always_share_a_bucket() {
+        // Whatever their sizes and wherever they sit, two ranges with a byte
+        // in common have a bucket in common: the order between them holds.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % below as u64) as usize
+        };
+        for _ in 0..20_000 {
+            let a = next(170 << 20);
+            let a_big = next(4) == 0;
+            let a_len = 1 + next(if a_big { 2 << 20 } else { 6 * 1024 });
+            // A second range that starts inside the first.
+            let b = a + next(a_len);
+            let b_big = next(4) == 0;
+            let b_len = 1 + next(if b_big { 2 << 20 } else { 6 * 1024 });
+            let (x, y) = (order(a, a + a_len), order(b, b + b_len));
+            assert!(x.0.iter().zip(y.0).any(|(p, q)| p & q != 0), "{a:#x}+{a_len:#x} {b:#x}+{b_len:#x}");
+        }
     }
 
     #[test]
@@ -724,7 +908,7 @@ mod tests {
                 let reserved_order = Arc::clone(&reserved_order);
                 let barrier = Arc::clone(&barrier);
                 s.spawn(move || {
-                    let mask = (1u64 << a) | (1u64 << b);
+                    let mask = of(&[a, b]);
                     let mut tickets = {
                         let _g = reserve_lock.lock().unwrap();
                         reserved_order.lock().unwrap().push(tid);
@@ -754,11 +938,11 @@ mod tests {
         }
 
         // Disjoint buckets (10 and 42) run in parallel while bucket 10 is held.
-        let mut hold = super::reserve_write_order(1u64 << 10);
+        let mut hold = super::reserve_write_order(of(&[10]));
         hold.wait();
         let disjoint_done = std::thread::scope(|s| {
             s.spawn(|| {
-                let mut t = super::reserve_write_order(1u64 << 42);
+                let mut t = super::reserve_write_order(of(&[42]));
                 t.wait();
                 true
             })

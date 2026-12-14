@@ -1155,7 +1155,7 @@ impl Feed {
         to: usize,
         made: &mut Option<Made>,
         later: &mut DirectWrites,
-        later_mask: &mut u64,
+        later_mask: &mut direct::OrderMask,
     ) -> Result<(), Want> {
         if self.direct == 0 {
             return self.queue(start, from, to, made);
@@ -1181,7 +1181,7 @@ impl Feed {
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
             return Ok(());
         }
-        *later_mask |= direct::bucket_mask(from - start, to - start);
+        later_mask.add(from - start, to - start);
         later.push((from, dst, to - from));
         Ok(())
     }
@@ -2210,7 +2210,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
-        let mut direct_mask = 0u64;
+        let mut direct_mask = direct::OrderMask::default();
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;

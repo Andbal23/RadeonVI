@@ -19,6 +19,20 @@
 
 **RadeonVI** is an Xbox Series Direct3D 12 compatibility layer for Linux on AMD Radeon GPUs. It uses GE-Proton, vkd3d-proton and Mesa RADV. The project is based on [VODKA](https://github.com/skuza-oss/vodka), which builds on the work of the larp and VIctory communities.
 
+## Platform support
+
+> **RadeonVI runs on Linux with AMD Radeon GPUs.** It is not a Windows build and it does not target NVIDIA or Intel GPUs.
+
+| | Supported |
+| --- | --- |
+| **Operating system** | **Linux** (x86_64, Wayland or X11) |
+| **GPU vendor** | **AMD Radeon**: RDNA 2 / RDNA 3 / RDNA 4 (RX 6000 / 7000 / 9000 series) |
+| **Graphics driver** | Mesa RADV (Vulkan), through GE-Proton and vkd3d-proton |
+| **Tested configuration** | Radeon RX 6800 XT 16 GB (RDNA 2), Ryzen 7 5700X, Arch/CachyOS Linux, Mesa 26.3.2, GE-Proton11-18 |
+| **PortWatch Lab** | Listed as `Andbal23/RadeonVI` (Linux + AMD); `./scripts/run-linux.sh --portwatch` runs the Lab's settings: 4K FSR Quality, hardware ray tracing on, frame generation off |
+
+Other RDNA 2/3/4 cards and distributions are expected to work but are not part of the tested configuration above.
+
 The Linux launcher offers six ultrawide presets, FSR controls and an experimental direct buffer upload option. [Read the fork comparison and ultrawide test results](docs/ultrawide-amd.md).
 
 You supply your own game files and any required vendor runtimes. The engine bundles contain the compatibility layer, replacement shaders, launch scripts and documentation.
@@ -49,7 +63,7 @@ Make the AppImage executable, start it and choose the engine in Setup. Game file
 ### Option A: Prebuilt Release (AppImage Launcher + Engine Tarball — Recommended for Testers)
 1. **Prerequisites:**
    - **GPU:** AMD Radeon RX 6000 / 7000 / 9000 series (**RDNA 2 / RDNA 3 / RDNA 4**, 16 GB VRAM recommended for 4K) with **Resizable BAR (Smart Access Memory)** enabled in BIOS and up-to-date **Mesa RADV** (`vulkan-radeon`).
-   - **Proton:** **GE-Proton 11+** (tested with `GE-Proton11-17+`; provides `ntsync`, `winewayland.drv`, and `VkLayer_GE_hdr_colorspace` for native HDR10).
+   - **Proton:** **GE-Proton 11+** (tested with `GE-Proton11-18`; provides `ntsync`, `winewayland.drv`, and `VkLayer_GE_hdr_colorspace` for native HDR10).
 2. **Download Launcher & Engine Bundle:**
    - Download the [RadeonVI Launcher AppImage](https://github.com/Andbal23/RadeonVI-Launcher/releases/latest/download/RadeonVI-Launcher-x86_64.AppImage) (`chmod +x RadeonVI-Launcher-x86_64.AppImage && ./RadeonVI-Launcher-x86_64.AppImage`).
    - Download the latest `RadeonVI-engine-linux-x86_64-*.tar.zst` (or `.tar.xz`) from [Releases](https://github.com/Andbal23/RadeonVI/releases/latest), or let the Launcher fetch/install it in **Setup**.
