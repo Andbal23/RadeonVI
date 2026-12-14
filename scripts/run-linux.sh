@@ -537,6 +537,74 @@ if [[ "${LARP_GAMEMODE:-1}" != "0" ]] && command -v gamemoderun >/dev/null 2>&1;
     launch_prefix+=(gamemoderun)
 fi
 
+# ---- AMD GPU performance level for the run (LARP_GPU_PERF=0 leaves the driver default) ----
+# With the driver's default ("auto") the card's clock follows the load, and a
+# frame-paced load lets it settle well below its top state: lower and less
+# even frame rates. GameMode's helper may set the level without a password
+# for members of the "gamemode" group; the level goes back to "auto" when the
+# run ends, however it ends.
+gpu_perf_note=""
+gpu_perf_raise() {
+    if [[ "${LARP_GPU_PERF:-auto}" =~ ^(0|off|no|false)$ ]]; then
+        return 0
+    fi
+    local dev best="" best_vram=-1 vram
+    for dev in /sys/class/drm/card[0-9]*/device; do
+        [[ -r "$dev/vendor" && "$(<"$dev/vendor")" == "0x1002" ]] || continue
+        [[ -r "$dev/power_dpm_force_performance_level" ]] || continue
+        vram=0
+        if [[ -r "$dev/mem_info_vram_total" ]]; then
+            vram="$(<"$dev/mem_info_vram_total")"
+        fi
+        if (( vram > best_vram )); then
+            best="$dev"
+            best_vram="$vram"
+        fi
+    done
+    [[ -n "$best" ]] || return 0
+    local level_file="$best/power_dpm_force_performance_level"
+    local card="${best%/device}"
+    card="${card##*/card}"
+    local marker="${XDG_RUNTIME_DIR:-/tmp}/larp-gpu-perf-card$card"
+    local level
+    level="$(<"$level_file")"
+    # Only a level this script may put back: the default, or one an earlier
+    # run of it left behind.
+    if [[ "$level" != "auto" && ! ( "$level" == "high" && -e "$marker" ) ]]; then
+        gpu_perf_note="performance level '$level' (set outside this script, left as it is)"
+        return 0
+    fi
+    local helper="" candidate
+    for candidate in /usr/lib/gamemode/gpuclockctl /usr/libexec/gpuclockctl /usr/lib/x86_64-linux-gnu/gamemode/gpuclockctl; do
+        if [[ -x "$candidate" ]]; then
+            helper="$candidate"
+            break
+        fi
+    done
+    if [[ -z "$helper" ]] || ! command -v pkexec >/dev/null 2>&1 || [[ " $(id -nG) " != *" gamemode "* ]]; then
+        gpu_perf_note="performance level 'auto' (tip: install GameMode and join the 'gamemode' group to hold the card's top power state while playing)"
+        return 0
+    fi
+    if [[ "$level" != "high" ]]; then
+        timeout 10 pkexec "$helper" "$card" set high </dev/null >/dev/null 2>&1 || true
+    fi
+    if [[ "$(<"$level_file")" != "high" ]]; then
+        gpu_perf_note="performance level 'auto' (GameMode's helper could not raise it)"
+        return 0
+    fi
+    : > "$marker" 2>/dev/null || true
+    gpu_perf_note="performance level 'high' for this run, back to 'auto' when it ends (LARP_GPU_PERF=0 turns this off)"
+    # The launch below replaces this shell, so its process id is the run's.
+    # A watcher in a session of its own outlives any way the run is stopped.
+    local run_pid=$$
+    setsid bash -c '
+        while kill -0 "$1" 2>/dev/null; do sleep 2; done
+        timeout 10 pkexec "$2" "$3" set auto </dev/null >/dev/null 2>&1
+        rm -f "$4"
+    ' larp-gpu-perf "$run_pid" "$helper" "$card" "$marker" </dev/null >/dev/null 2>&1 &
+    disown 2>/dev/null || true
+}
+
 # ---- What a DLL file is (Wine writes "Wine builtin DLL" at 0x40 of its PE builtins) ----
 dll_marker() {
     { dd if="$1" bs=1 skip=64 count=16 2>/dev/null || true; } | tr -d '\000'
@@ -730,6 +798,10 @@ echo "    $HW_TIER_BANNER"
 echo "    FSR 4:       $FSR4_BANNER ($amdxc_ovr)"
 echo "    Card budget: ${card_budget_mb:-auto} MB | Async compute: $LARP_ASYNC_COMPUTE | Mip bias: $LARP_MIP_BIAS | RT fast trace: $LARP_RT_FAST_TRACE"
 echo "    OS Stack:    prefix='${launch_prefix[*]:-none}' | CPU governor=${cpu_gov:-unknown}"
+gpu_perf_raise
+if [[ -n "$gpu_perf_note" ]]; then
+    echo "    GPU power:   $gpu_perf_note"
+fi
 if [[ -n "$proton_warning" ]]; then
     echo "    Warning:     $proton_warning"
 fi

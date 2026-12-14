@@ -80,6 +80,7 @@ Single-run tuning checks kept the existing defaults. `RADV_EXPERIMENTAL=transfer
    Seeds `LARP_MIP_BIAS=auto-soft` from `settings.ini` before the game creates its startup samplers (`-0.788` at Balanced, `-0.585` at Quality), eliminating blurry upscaled textures.
 5. **Linux OS Stack & RDNA 2 Frame-Pacing (`scripts/run-linux.sh`):**  
    - Launches via `gamemoderun` + `ionice -c 2 -n 0` for maximum DirectStorage I/O & scheduler priority (tip: `sudo usermod -aG gamemode $USER` lets GameMode lift `powersave` CPU governors to `performance` for tighter 1% / 0.1% lows).
+   - Holds the Radeon card at its top power state for the run (`power_dpm_force_performance_level=high`, back to `auto` when the game ends) through GameMode's helper, for members of the `gamemode` group. With the driver default the clock follows the load and settles low under a frame-paced game: on an RX 6800 XT the same scene ran at 20-26 FPS on `auto` and a steady 28 FPS on `high`, with higher 1% lows. It draws more power; `LARP_GPU_PERF=0` turns it off.
    - Disables `RADV_EXPERIMENTAL=transfer_queue` and sets `LARP_HEAP_GAP=4096` (cutting copy-queue stalls and boosting 4K static FPS by `+8%`).
    - Enables `LARP_OPT_RELEASE_HELD=1` (async D3D12 resource reaper), `LARP_KEEP_GRAPHICS_PIPELINES=1`, `LARP_KEEP_WORLD_LOAD=1`, `LARP_QUAD_PREWARM=1`, and auto-calculates `--card-budget` VRAM headroom (`vram_mb - 2560`).
    - Skips Windows-only NVIDIA `DXCache` `VirtualQuery` working-set walks on non-NVIDIA GPUs (`crates/larp-gpu/src/drivercache.rs`).
