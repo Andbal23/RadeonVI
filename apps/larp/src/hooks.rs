@@ -105,6 +105,39 @@ fn fence_reached(observed: u64, expected: u64) -> bool {
     observed.wrapping_sub(expected) & 0x0080_0000_0000_0000 == 0
 }
 
+/// `LARP_LOG_PRESENT_US=1`: how long the title's threads stand in blocking
+/// fence waits, as a share of the time gone by, said every 512 waits.
+fn note_blocked(since: std::time::Instant) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_LOG_PRESENT_US").as_deref() == Ok("1")) {
+        return;
+    }
+    static US: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    static LONGEST: AtomicU64 = AtomicU64::new(0);
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let us = since.elapsed().as_micros() as u64;
+    US.fetch_add(us, Ordering::Relaxed);
+    LONGEST.fetch_max(us, Ordering::Relaxed);
+    if COUNT.fetch_add(1, Ordering::Relaxed) + 1 < 512 {
+        return;
+    }
+    let count = COUNT.swap(0, Ordering::Relaxed);
+    let total = US.swap(0, Ordering::Relaxed);
+    let longest = LONGEST.swap(0, Ordering::Relaxed);
+    let now = std::time::Instant::now();
+    let gone = LAST.lock().unwrap_or_else(|e| e.into_inner()).replace(now).map(|last| now.duration_since(last));
+    if let Some(gone) = gone {
+        tracing::info!(
+            "hook: title fence waits that blocked: {count} in {:.2} s, {:.1} ms on average, {:.1} ms the longest, {:.1} % of the time gone by (threads added up)",
+            gone.as_secs_f64(),
+            total as f64 / count.max(1) as f64 / 1000.0,
+            longest as f64 / 1000.0,
+            total as f64 / gone.as_micros().max(1) as f64 * 100.0,
+        );
+    }
+}
+
 extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *const FenceDesc, mode: u8) {
     let fallback = || {
         FALLBACKS.fetch_add(1, Ordering::Relaxed);
@@ -152,6 +185,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    let blocked_at = std::time::Instant::now();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {
@@ -162,6 +196,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return fallback();
         }
         if fence_reached(observed, expected) {
+            note_blocked(blocked_at);
             let hit = if woken { &WAKE_HITS } else { &TIMEOUT_HITS };
             let hits = hit.fetch_add(1, Ordering::Relaxed) + 1;
             if hits == 1 || (hits >= 64 && hits.is_power_of_two()) || hits % 4096 == 0 {

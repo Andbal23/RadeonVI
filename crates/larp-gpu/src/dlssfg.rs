@@ -963,6 +963,100 @@ enum Shown {
     Kept,
 }
 
+/// Space pictures from the first Present call. Capture and generation can
+/// already have taken more than half a frame by then (#1144, #1191).
+fn schedule_remaining(
+    waiting: &mut VecDeque<(Instant, Shown)>,
+    started: Instant,
+    first_present: Option<Instant>,
+    interval: Duration,
+    each: u32,
+) {
+    let Some(first) = first_present else {
+        // No intermediate picture was submitted. The original is due now.
+        waiting.push_back((started, Shown::Kept));
+        return;
+    };
+    let step = interval / (each + 1);
+    for k in 1..each {
+        waiting.push_back((first + step * k, Shown::Generated(k as usize)));
+    }
+    waiting.push_back((first + step * each, Shown::Kept));
+}
+
+/// `LARP_LOG_PRESENT_US=1`: the steps between the pictures shown, by what
+/// the step led up to (the title's own picture or a generated one), said
+/// every 256 pictures. Even pacing has both kinds near half a frame.
+fn note_step(at: Instant, kept: bool) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("LARP_LOG_PRESENT_US").as_deref() == Ok("1")) {
+        return;
+    }
+    static STEPS: Mutex<(Option<Instant>, [Vec<u32>; 2])> = Mutex::new((None, [Vec::new(), Vec::new()]));
+    let mut steps = held(&STEPS);
+    if let Some(last) = steps.0.replace(at) {
+        let us = at.saturating_duration_since(last).as_micros().min(u128::from(u32::MAX)) as u32;
+        steps.1[usize::from(kept)].push(us);
+    }
+    let count = steps.1[0].len() + steps.1[1].len();
+    if count < 256 {
+        return;
+    }
+    let average = steps.1.iter().flatten().map(|&us| u64::from(us)).sum::<u64>() / count as u64;
+    let short = steps.1.iter().flatten().filter(|&&us| u64::from(us) * 4 < average).count();
+    let of = |v: &mut Vec<u32>| {
+        v.sort_unstable();
+        let mean = v.iter().map(|&us| u64::from(us)).sum::<u64>() as f64 / v.len().max(1) as f64 / 1000.0;
+        let at = |q: usize| v.get((v.len() * q / 100).min(v.len().saturating_sub(1))).copied().unwrap_or(0) as f64 / 1000.0;
+        (v.len(), mean, at(5), at(50), at(95))
+    };
+    let [generated, own] = &mut steps.1;
+    let (g, o) = (of(generated), of(own));
+    tracing::info!(
+        "frame generation: steps between shown pictures over {count}: to a generated one {} (mean {:.1} ms, 5th {:.1}, median {:.1}, 95th {:.1}); to the title's own {} (mean {:.1} ms, 5th {:.1}, median {:.1}, 95th {:.1}); under a quarter of the average {short}",
+        g.0, g.1, g.2, g.3, g.4, o.0, o.1, o.2, o.3, o.4,
+    );
+    generated.clear();
+    own.clear();
+}
+
+/// A late pacer cannot display pictures at deadlines already passed.
+/// Keep the newest one due, but never skip the title's own picture.
+/// Adapted from Project ReVIve (vx-gpu/src/dlssfg.rs `take_due`), GPL-3.0.
+fn take_due(waiting: &mut VecDeque<(Instant, Shown)>, now: Instant) -> Option<(Shown, u64)> {
+    let mut skipped = 0;
+    while let Some(&(at, shown)) = waiting.front() {
+        if at > now {
+            break;
+        }
+        waiting.pop_front();
+        if shown == Shown::Kept || waiting.front().is_none_or(|&(next, _)| next > now) {
+            return Some((shown, skipped));
+        }
+        skipped += 1;
+    }
+    None
+}
+
+#[cfg(test)]
+#[test]
+fn late_pacer_skips_only_superseded_generated_pictures() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let batch = || VecDeque::from([(at(8), Shown::Generated(1)), (at(16), Shown::Generated(2)), (at(24), Shown::Kept)]);
+    let mut q = batch();
+    assert!(take_due(&mut q, at(7)).is_none());
+    for (ms, want) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
+        assert!(take_due(&mut q, at(ms)) == Some((want, 0)));
+    }
+    let mut q = batch();
+    assert!(take_due(&mut q, at(17)) == Some((Shown::Generated(2), 1)));
+    assert!(take_due(&mut q, at(24)) == Some((Shown::Kept, 0)));
+    let mut q = batch();
+    assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, 2)));
+    assert!(q.is_empty());
+}
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1096,8 +1190,8 @@ impl Presenting {
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
     /// list of ours, with the planes over it, then presented.
-    fn show(&mut self, host: &Host, shown: Shown) {
-        let Some(pictures) = self.pictures.clone() else { return };
+    fn show(&mut self, host: &Host, shown: Shown) -> Option<Instant> {
+        let pictures = self.pictures.clone()?;
         let source = match shown {
             Shown::Kept => &pictures.kept,
             Shown::Generated(i) => &pictures.generated[i],
@@ -1107,7 +1201,7 @@ impl Presenting {
             let index = self.swap_chain.GetCurrentBackBufferIndex();
             self.swap_chain.GetBuffer::<ID3D12Resource>(index)
         };
-        let Ok(back) = back else { return };
+        let back = back.ok()?;
         let (size, format) = self.window;
         // Copied where it has the window's size, drawn stretched where not.
         let whole = [pictures.made_for.0, pictures.made_for.1] == size;
@@ -1150,17 +1244,25 @@ impl Presenting {
             // Until that list has run (or at once, if it did not).
             self.retire(Box::new(panel));
         }
-        if ran {
-            self.present();
+        let at = ran.then(|| self.present());
+        if let Some(at) = at {
+            note_step(at, shown == Shown::Kept);
         }
+        at
     }
 
-    fn present(&self) {
+    fn present(&self) -> Instant {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        let (sync_interval, flags) = crate::host::present_params();
+        // At interval 0, tearing allowed where the system can: a present that
+        // waits a vblank here holds the presenting lock and the title's next
+        // frame behind it. Our pacer times the pictures instead.
+        // Adapted from Project ReVIve (vx-gpu/src/dlssfg.rs `present`), GPL-3.0.
+        // A blocking Present already consumes part of the interval.
+        let at = Instant::now();
         // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(sync_interval, flags) });
+        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
         PRESENTED.fetch_add(1, Relaxed);
+        at
     }
 
     /// The title's next frame is here: of what still waits, the generated
@@ -1623,12 +1725,8 @@ pub(crate) fn present(
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    p.show(host, Shown::Generated(0));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
-    }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    let first = p.show(host, Shown::Generated(0));
+    schedule_remaining(&mut p.waiting, now, first, p.interval, each);
     drop(presenting);
     WAITING.notify_one();
     true
@@ -2138,8 +2236,11 @@ fn pacer() {
                     WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     if let Some(p) = presenting.as_mut()
-                        && let Some((_, shown)) = p.waiting.pop_front()
+                        && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
                     {
+                        if skipped != 0 {
+                            DROPPED.fetch_add(skipped, Relaxed);
+                        }
                         let _zone = larp_tracy::zone!("frame generation: show a waiting picture");
                         p.show(host, shown);
                     }
@@ -2196,6 +2297,41 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{Duration, Instant, Shown, VecDeque, schedule_remaining};
+
+    #[test]
+    fn fsr_spacing_starts_when_the_first_present_is_submitted() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(32);
+        for preparation_ms in [0, 5, 23] {
+            let first = start + Duration::from_millis(preparation_ms);
+            let mut queue = VecDeque::new();
+            schedule_remaining(&mut queue, start, Some(first), interval, 1);
+            let (due, shown) = queue.pop_front().unwrap();
+            assert_eq!(due.saturating_duration_since(first), Duration::from_millis(16));
+            assert!(shown == Shown::Kept && queue.is_empty());
+        }
+    }
+
+    #[test]
+    fn fsr_later_pictures_share_the_first_present_deadline_origin() {
+        let start = Instant::now();
+        let first = start + Duration::from_millis(6);
+        let mut queue = VecDeque::new();
+        schedule_remaining(&mut queue, start, Some(first), Duration::from_millis(32), 3);
+        for (ms, picture) in [(8, Shown::Generated(1)), (16, Shown::Generated(2)), (24, Shown::Kept)] {
+            assert!(queue.pop_front() == Some((first + Duration::from_millis(ms), picture)));
+        }
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn fsr_never_waits_for_a_generated_picture_that_was_not_submitted() {
+        let start = Instant::now();
+        let mut queue = VecDeque::new();
+        schedule_remaining(&mut queue, start, None, Duration::from_millis(32), 1);
+        assert!(queue.pop_front() == Some((start, Shown::Kept)) && queue.is_empty());
+    }
 
     #[test]
     fn dlss_status_separates_configured_and_reported_frames() {
