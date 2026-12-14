@@ -738,6 +738,16 @@ fn taking(list: &List, host: &crate::host::HostList) {
     });
 }
 
+/// Per-title-list slice metadata inside a [`detach_with_spans`] result, used
+/// by `sendprep::execute_detached` to plan dependency-closed group cuts after
+/// detaching lists for `LARP_SUBMIT_AHEAD`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DetachedSpan {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) setup_sync: bool,
+}
+
 /// Takes the host sides of submitted lists without waits for memory values
 /// (each once, however often the submission names it) and leaves each list
 /// a closed host list for its next reset ([`spare_list`]): what was taken,
@@ -745,16 +755,35 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let (taken, order, _) = detach_inner(lists, false);
+    (taken, order)
+}
+
+/// Like [`detach`], also returning per-title-list contiguous slices and
+/// `has_setup_sync` flags when `lists` has at least two non-null lists and no
+/// duplicates (otherwise the span vector is empty so `sendprep` submits as one
+/// group).
+pub(crate) fn detach_with_spans(lists: &[This]) -> (Vec<Detached>, Vec<usize>, Vec<DetachedSpan>) {
+    detach_inner(lists, lists.len() >= 2)
+}
+
+fn detach_inner(lists: &[This], record_spans: bool) -> (Vec<Detached>, Vec<usize>, Vec<DetachedSpan>) {
     let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
     // The lists taken, with the places of their host lists in `taken`.
     let mut seen = crate::host::FastMap::<This, std::ops::Range<usize>>::default();
     let mut order = Vec::with_capacity(lists.len());
+    let mut spans = if record_spans { Vec::with_capacity(lists.len()) } else { Vec::new() };
+    let mut track_spans = record_spans;
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some(places) = seen.get(&this) {
             order.extend(places.clone());
+            if track_spans {
+                spans.clear();
+                track_spans = false;
+            }
             continue;
         }
         // SAFETY: one of our lists, closed and submitted: nothing records
@@ -770,6 +799,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
+        let setup_sync = track_spans && list.syncs.load(std::sync::atomic::Ordering::Relaxed) != 0;
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
@@ -789,10 +819,13 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             _state: Some(state),
         });
         let places = start..taken.len();
+        if track_spans {
+            spans.push(DetachedSpan { start: places.start, end: places.end, setup_sync });
+        }
         order.extend(places.clone());
         seen.insert(this, places);
     }
-    (taken, order)
+    (taken, order, spans)
 }
 
 pub(crate) extern "system" fn create_allocator(

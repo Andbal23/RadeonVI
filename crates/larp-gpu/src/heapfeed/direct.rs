@@ -56,9 +56,10 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
-/// size from address 0. 4 KiB avoids false-sharing collisions on small
-/// ~175-byte queued ranges in dense scenes (~680 KiB of marks for a 174 MiB heap).
-const SPAN: usize = 4 << 10;
+/// size from address 0. 1 KiB cuts false-sharing CopyPending cascades on
+/// small ~128-byte ranges in dense scenes (~2.8 MiB of packed marks for a
+/// 174 MiB heap, fitting `copy` and `direct` in one cache line).
+const SPAN: usize = 1 << 10;
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): whether the fed heap is requested
 /// in CPU-mapped card memory (`D3D12_HEAP_TYPE_GPU_UPLOAD`). Hosts without GPU
@@ -100,10 +101,17 @@ pub(super) enum Verdict {
     InFlight,
 }
 
+/// The two marks of a single stripe, packed into 16 bytes so `Marks::check`
+/// touches one cache line instead of two disjoint arrays.
+#[repr(C)]
+struct StripeMark {
+    copy: AtomicU64,
+    direct: AtomicU64,
+}
+
 /// The two marks of every stripe of the heap.
 struct Marks {
-    copy: Box<[AtomicU64]>,
-    direct: Box<[AtomicU64]>,
+    stripes: Box<[StripeMark]>,
 }
 
 fn stripes_of(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
@@ -116,8 +124,9 @@ impl Marks {
     fn new(heap_len: usize) -> Marks {
         let stripes = heap_len.div_ceil(SPAN);
         Marks {
-            copy: (0..stripes).map(|_| AtomicU64::new(PENDING)).collect(),
-            direct: (0..stripes).map(|_| AtomicU64::new(0)).collect(),
+            stripes: (0..stripes)
+                .map(|_| StripeMark { copy: AtomicU64::new(PENDING), direct: AtomicU64::new(0) })
+                .collect(),
         }
     }
 
@@ -126,15 +135,15 @@ impl Marks {
     fn check(&self, from: usize, to: usize, finished: u64, cut: u64) -> Verdict {
         let mut verdict = Verdict::InPlace;
         for s in stripes_of(from, to) {
-            // Queued copies take priority. Avoid touching the second mark
-            // array for pending stripes, or after a direct conflict when
-            // only a pending copy can still change the verdict.
-            let Some(c) = self.copy.get(s) else { return Verdict::CopyPending };
-            let c = c.load(Relaxed);
+            // Queued copies take priority. Avoid touching the direct mark
+            // for pending stripes, or after a direct conflict when only a
+            // pending copy can still change the verdict.
+            let Some(m) = self.stripes.get(s) else { return Verdict::CopyPending };
+            let c = m.copy.load(Relaxed);
             if c > finished {
                 return Verdict::CopyPending;
             }
-            if verdict == Verdict::InPlace && !may_write(c, self.direct[s].load(Relaxed), finished, cut) {
+            if verdict == Verdict::InPlace && !may_write(c, m.direct.load(Relaxed), finished, cut) {
                 verdict = Verdict::InFlight;
             }
         }
@@ -145,12 +154,12 @@ impl Marks {
     /// next one is the first to see it.
     fn wrote(&self, from: usize, to: usize, cut: u64) {
         for s in stripes_of(from, to) {
-            if let Some(d) = self.direct.get(s) {
+            if let Some(m) = self.stripes.get(s) {
                 // Feed::put is the only writer. The feed lock
                 // serializes it with cut_locked, and CUT never decreases.
                 // Repeated writes in a cut need no locked read-modify-write.
-                debug_assert!(d.load(Relaxed) <= cut + 1);
-                d.store(cut + 1, Relaxed);
+                debug_assert!(m.direct.load(Relaxed) <= cut + 1);
+                m.direct.store(cut + 1, Relaxed);
             }
         }
     }
@@ -158,8 +167,8 @@ impl Marks {
     /// `[from, to)` queued for a copy: pending until a cut takes it.
     fn queued(&self, from: usize, to: usize) {
         for s in stripes_of(from, to) {
-            if let Some(c) = self.copy.get(s) {
-                c.store(PENDING, Relaxed);
+            if let Some(m) = self.stripes.get(s) {
+                m.copy.store(PENDING, Relaxed);
             }
         }
     }
@@ -170,8 +179,8 @@ impl Marks {
     fn sent(&self, ranges: impl Iterator<Item = (u64, u64)>, number: u64) {
         for (at, len) in ranges.filter(|&(_, len)| len > 0) {
             for s in stripes_of(at as usize, (at + len) as usize) {
-                if let Some(c) = self.copy.get(s) {
-                    c.store(number, Relaxed);
+                if let Some(m) = self.stripes.get(s) {
+                    m.copy.store(number, Relaxed);
                 }
             }
         }
@@ -193,13 +202,105 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// every write falls back to its queued copy instead.
 static EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Serializes the card-buffer memcpys of writes decided in place, in
-/// announcement order. P1 (#5707): concurrent `written` calls otherwise race
-/// each other's write-combining stores over overlapping ranges. Taken while
-/// the feed's lock is still held (so memcpy order matches decision order)
-/// and released after the bytes land and drain; never the reverse order
-/// (the feed's lock is never acquired while this is held).
-static WRITE_ORDER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Number of independent write-order buckets (matches `u64` bitmask width).
+const WRITE_BUCKETS: usize = 64;
+
+/// One cache-line-aligned ticket bucket for serializing overlapping card-buffer
+/// writes without blocking inside the feed lock (`FEED -> WRITE_ORDER` convoy).
+///
+/// Tickets are reserved non-blockingly while `FEED` is held, establishing a
+/// strict global total order across all touched buckets (Wait-for graph is a
+/// DAG, so multi-bucket reservations cannot deadlock). Disjoint ranges copy to
+/// GPU_UPLOAD memory in parallel; overlapping ranges share at least one
+/// `SPAN`-byte stripe and therefore wait on the common bucket's `done` counter
+/// until the earlier writer has drained its WC stores (`SFENCE`).
+#[repr(align(64))]
+struct WriteBucket {
+    next: AtomicU64,
+    done: AtomicU64,
+}
+
+impl WriteBucket {
+    const fn new() -> Self {
+        Self { next: AtomicU64::new(0), done: AtomicU64::new(0) }
+    }
+}
+
+static WRITE_ORDER_BUCKETS: [WriteBucket; WRITE_BUCKETS] = [const { WriteBucket::new() }; WRITE_BUCKETS];
+
+/// Bitmask of write-order buckets touched by heap-relative bytes `[from, to)`.
+#[inline]
+pub(super) fn bucket_mask(from: usize, to: usize) -> u64 {
+    if from >= to {
+        return 0;
+    }
+    let first = from / SPAN;
+    let last = (to - 1) / SPAN;
+    if last - first >= WRITE_BUCKETS - 1 {
+        return u64::MAX;
+    }
+    let count = last - first + 1;
+    let bits = (1u64 << count) - 1;
+    bits.rotate_left((first & (WRITE_BUCKETS - 1)) as u32)
+}
+
+/// Ticket reservations for one in-place write batch. Reserved non-blockingly
+/// under `FEED`, waited on and released outside `FEED`.
+pub(super) struct WriteTickets {
+    tickets: smallvec::SmallVec<[(u8, u64); 4]>,
+    waited: bool,
+    released: bool,
+}
+
+impl WriteTickets {
+    /// Wait until every earlier write touching any bucket in this reservation
+    /// has drained its write-combining stores.
+    pub(super) fn wait(&mut self) {
+        if self.waited {
+            return;
+        }
+        for &(bucket, ticket) in &self.tickets {
+            let done = &WRITE_ORDER_BUCKETS[bucket as usize].done;
+            if done.load(Acquire) == ticket {
+                continue;
+            }
+            let mut spins = 0u32;
+            while done.load(Acquire) != ticket {
+                if spins < 2_000 {
+                    spins += 1;
+                    std::hint::spin_loop();
+                } else if spins < 2_256 {
+                    spins += 1;
+                    std::thread::yield_now();
+                } else {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            }
+        }
+        self.waited = true;
+    }
+
+    fn release_now(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        for &(bucket, ticket) in &self.tickets {
+            WRITE_ORDER_BUCKETS[bucket as usize].done.store(ticket + 1, Release);
+        }
+    }
+}
+
+impl Drop for WriteTickets {
+    fn drop(&mut self) {
+        if !self.released {
+            if !self.waited {
+                self.wait();
+            }
+            self.release_now();
+        }
+    }
+}
 
 /// Raised at each cut, under the feed's lock; writes in place decided under
 /// it are counted in [`WRITING`] by its parity until their bytes are written.
@@ -287,12 +388,10 @@ pub(super) fn writing(n: usize) -> u64 {
     epoch
 }
 
-/// The `n` writes of `epoch` ([`writing`]) have their bytes in the card
-/// buffer. The fence drains the processor's write-combining buffers first:
-/// an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence, and enough:
-/// only the CPU's WC stores must land before the GPU is told), a `SeqCst`
-/// fence elsewhere.
-pub(super) fn written(epoch: u64, n: usize) {
+/// Drains CPU write-combining stores so bytes land in VRAM before later
+/// writers or the GPU read them.
+#[inline]
+fn wc_drain_fence() {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: `SFENCE` only orders the CPU's own stores; no memory is
     // touched.
@@ -301,6 +400,24 @@ pub(super) fn written(epoch: u64, n: usize) {
     };
     #[cfg(not(target_arch = "x86_64"))]
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The `n` writes of `epoch` ([`writing`]) have their bytes in the card
+/// buffer. The fence drains the processor's write-combining buffers first:
+/// an `SFENCE` on x86-64 (cheaper than a full `SeqCst` fence, and enough:
+/// only the CPU's WC stores must land before the GPU is told), a `SeqCst`
+/// fence elsewhere.
+pub(super) fn written(epoch: u64, n: usize) {
+    wc_drain_fence();
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+}
+
+/// Finishes a ticket-ordered in-place heap write batch with a single WC drain
+/// fence, releases its bucket tickets so waiting overlapping writers can start,
+/// and retires the `n` writes from `epoch`.
+pub(super) fn finish_write(mut tickets: WriteTickets, epoch: u64, n: usize) {
+    wc_drain_fence();
+    tickets.release_now();
     WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
 }
 
@@ -337,11 +454,19 @@ pub(super) fn bump_epoch_locked() -> u64 {
     EPOCH.fetch_add(1, Relaxed)
 }
 
-/// The card-buffer memcpy order of writes decided in place (P1, #5707):
-/// take while the feed's lock is still held, hold across the bytes landing
-/// and draining. Never acquire the feed's lock while this is held.
-pub(super) fn write_order() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+/// Reserves non-blocking per-bucket tickets for an in-place write batch whose
+/// heap-relative bytes cover `mask` ([`bucket_mask`]). Must be called while
+/// the feed's lock is held so ticket order matches decision order without ever
+/// blocking inside the feed lock.
+pub(super) fn reserve_write_order(mut mask: u64) -> WriteTickets {
+    let mut tickets = smallvec::SmallVec::new();
+    while mask != 0 {
+        let bucket = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        let ticket = WRITE_ORDER_BUCKETS[bucket].next.fetch_add(1, Relaxed);
+        tickets.push((bucket as u8, ticket));
+    }
+    WriteTickets { tickets, waited: false, released: false }
 }
 
 /// Waits until the writes in place of `epoch` (decided before its cut) have
@@ -519,7 +644,7 @@ mod tests {
                 }
                 _ => {
                     m.wrote(0, 8, cut);
-                    waiting.push((m.direct[0].load(std::sync::atomic::Ordering::Relaxed), line.front().copied()));
+                    waiting.push((m.stripes[0].direct.load(std::sync::atomic::Ordering::Relaxed), line.front().copied()));
                 }
             }
         }
@@ -559,5 +684,88 @@ mod tests {
         // Leave no trace: close the second cut's window again.
         super::executed(super::CUT.load(Relaxed));
         assert!(!super::post_cut());
+    }
+
+    #[test]
+    fn bucket_mask_covers_exact_stripes_and_saturates_wide_ranges() {
+        assert_eq!(super::bucket_mask(100, 100), 0);
+        assert_eq!(super::bucket_mask(0, 1), 1u64);
+        assert_eq!(super::bucket_mask(0, SPAN), 1u64);
+        assert_eq!(super::bucket_mask(SPAN - 1, SPAN + 1), 0b11u64);
+        // Wrap-around from bucket 63 to bucket 0.
+        let wrap = super::bucket_mask(63 * SPAN + 10, 64 * SPAN + 10);
+        assert_eq!(wrap, (1u64 << 63) | 1u64);
+        // 63 stripes (63 bits set, 1 clear).
+        let almost = super::bucket_mask(5 * SPAN, 68 * SPAN);
+        assert_eq!(almost.count_ones(), 63);
+        assert_eq!(almost & (1u64 << 4), 0);
+        // 64+ stripes saturate cleanly to all buckets.
+        assert_eq!(super::bucket_mask(0, 64 * SPAN), u64::MAX);
+        assert_eq!(super::bucket_mask(17 * SPAN, 200 * SPAN), u64::MAX);
+    }
+
+    #[test]
+    fn striped_write_tickets_order_overlaps_and_parallelize_disjoint_buckets() {
+        use std::sync::{Arc, Barrier, Mutex};
+        // Serialized reservation (as under FEED) ensures overlapping multi-bucket
+        // writes execute strictly in reservation order without deadlock.
+        let reserve_lock = Arc::new(Mutex::new(()));
+        let log = Arc::new(Mutex::new(Vec::<(usize, usize)>::new()));
+        let barrier = Arc::new(Barrier::new(4));
+
+        // 4 threads reserve overlapping pairs forming a cycle of buckets:
+        // (0,1), (1,2), (2,3), (3,0). Strict reservation order breaks any cycle.
+        let pairs = [(0usize, 1usize), (1, 2), (2, 3), (3, 0)];
+        let reserved_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+        std::thread::scope(|s| {
+            for (tid, (a, b)) in pairs.into_iter().enumerate() {
+                let reserve_lock = Arc::clone(&reserve_lock);
+                let log = Arc::clone(&log);
+                let reserved_order = Arc::clone(&reserved_order);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let mask = (1u64 << a) | (1u64 << b);
+                    let mut tickets = {
+                        let _g = reserve_lock.lock().unwrap();
+                        reserved_order.lock().unwrap().push(tid);
+                        super::reserve_write_order(mask)
+                    };
+                    // All 4 threads release the reserve lock before anyone waits!
+                    barrier.wait();
+                    tickets.wait();
+                    log.lock().unwrap().push((tid, 1));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    log.lock().unwrap().push((tid, 2));
+                    drop(tickets);
+                });
+            }
+        });
+        let order = reserved_order.lock().unwrap();
+        let events = log.lock().unwrap();
+        // Adjacent overlapping threads in reservation order never interleave their copies.
+        for pair in order.windows(2) {
+            let first_end = events.iter().position(|&e| e == (pair[0], 2)).unwrap();
+            let second_start = events.iter().position(|&e| e == (pair[1], 1)).unwrap();
+            let (a0, b0) = pairs[pair[0]];
+            let (a1, b1) = pairs[pair[1]];
+            if a0 == a1 || a0 == b1 || b0 == a1 || b0 == b1 {
+                assert!(first_end < second_start, "overlapping writes interleaved: {order:?} {events:?}");
+            }
+        }
+
+        // Disjoint buckets (10 and 42) run in parallel while bucket 10 is held.
+        let mut hold = super::reserve_write_order(1u64 << 10);
+        hold.wait();
+        let disjoint_done = std::thread::scope(|s| {
+            s.spawn(|| {
+                let mut t = super::reserve_write_order(1u64 << 42);
+                t.wait();
+                true
+            })
+            .join()
+            .unwrap()
+        });
+        assert!(disjoint_done);
+        drop(hold);
     }
 }

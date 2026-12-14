@@ -1,5 +1,17 @@
 # Changelog
 
+## RadeonVI 0.7.7
+
+- **Break the `heapfeed` `FEED -> WRITE_ORDER` lock convoy (`LARP_HEAP_DIRECT=1`):**
+  - Replace the single global `WRITE_ORDER` mutex (which blocked threads inside `FEED` waiting on another thread's PCIe write-combining memcpy) with a 64-bucket cache-line-aligned non-blocking ticket serializer (`reserve_write_order` / `finish_write`). Disjoint ranges now copy to VRAM in parallel while overlapping ranges stay strictly ordered across `SFENCE`, with a single-fence finish path and guaranteed deadlock freedom (strict DAG by `FEED` reservation order).
+  - Pack per-stripe `copy` and `direct` marks into a single 16-byte `StripeMark` struct (one cache line instead of two) and tighten stripe granularity from `4 KiB` to `1 KiB` (`SPAN = 1024`) to cut false-sharing `CopyPending` cascades on small ~128-byte heap writes.
+- **`sendprep`-compatible `submit-ahead v2` (`LARP_SUBMIT_AHEAD=1`, opt-in):**
+  - Preserve per-title-list slice boundaries and `has_setup_sync` metadata across `list::detach_with_spans` and route `Ahead::run` through `sendprep::execute_detached` so heavy detached submissions still split into dependency-closed groups on `larp-submit-ahead`.
+  - Lower `larp-submit-ahead` default priority from `THREAD_PRIORITY_HIGHEST` to `THREAD_PRIORITY_ABOVE_NORMAL` (matching `larp-list-*` workers so deferred command-list translation is not preempted; overridable via `LARP_SUBMIT_AHEAD_PRIORITY=normal|above_normal|highest`, classified as `RUNTIME_ONLY` in `pipeline::manifest`).
+  - Replace dual `SeqCst` `PUSHED`/`DONE` atomics with a single linearizable `IN_FLIGHT` counter, merge `done` + next-pop into one `LINE` lock acquisition per item, and skip `RAN`/`GIVEN` condvar wakeups when no thread is waiting.
+
+638 GPU tests passed under Wine (`0 failed`, `19 ignored`). Headless Wayland runs verified zero errors, zero dropped draws, zero `order_violations`, and zero `sent_with_unsent_dependency` with both `LARP_SUBMIT_AHEAD=0` and `LARP_SUBMIT_AHEAD=1`.
+
 ## RadeonVI 0.7.6
 
 - Lower CPU overhead across command-list recording, descriptor staging, and upload hot paths (zero visual changes):
