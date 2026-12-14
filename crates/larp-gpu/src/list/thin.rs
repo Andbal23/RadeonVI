@@ -1048,6 +1048,8 @@ fn experiment_block(seconds: u64, width: u64) -> Option<(u64, bool)> {
 
 fn submission_policy(now: std::time::Instant) -> (bool, bool) {
     static AB: OnceLock<Option<(std::time::Instant, u64)>> = OnceLock::new();
+    static RECORDS: OnceLock<bool> = OnceLock::new();
+    let records = *RECORDS.get_or_init(|| std::env::var("LARP_RECORD_AB").is_ok_and(|v| v == "1"));
     let experiment = AB.get_or_init(|| {
         let width = std::env::var("LARP_THIN_AB_SECONDS").ok()?.trim().parse::<u64>().ok()?;
         (5..=120).contains(&width).then_some((now, width))
@@ -1060,9 +1062,14 @@ fn submission_policy(now: std::time::Instant) -> (bool, bool) {
     };
     static LAST: AtomicU64 = AtomicU64::new(0);
     if LAST.load(Relaxed) <= block && LAST.fetch_max(block + 1, Relaxed) <= block {
-        tracing::info!(block, candidate, width, "deferred lists: scheduler experiment");
+        if records {
+            crate::descriptor::PREFETCH.store(candidate, Relaxed);
+            tracing::info!(block, candidate, width, "deferred lists: record prefetch experiment");
+        } else {
+            tracing::info!(block, candidate, width, "deferred lists: scheduler experiment");
+        }
     }
-    (candidate, candidate)
+    if records { (false, false) } else { (candidate, candidate) }
 }
 
 // Cache progress once. Equal-sized recordings keep submission order.
@@ -1236,6 +1243,7 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         }
     }
     let total_us = thin_t0.elapsed().as_micros() as u64;
+    crate::framewaits::translated(total_us);
     crate::host::note_hitch_us(crate::host::HITCH_THIN_WAIT, total_us);
     if threshold != 0 && total_us >= threshold {
         tracing::info!(

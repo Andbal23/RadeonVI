@@ -6804,7 +6804,17 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            #[cfg(target_arch = "x86_64")]
+            let ahead = captured.is_none() && built.entries.len() >= 8
+                && crate::descriptor::PREFETCH.load(std::sync::atomic::Ordering::Relaxed);
             for i in 0..built.entries.len() {
+                #[cfg(target_arch = "x86_64")]
+                if ahead && let Some(&next) = built.entries.get(i + 4) {
+                    let slot = next & tablefill::INDEX;
+                    if slot < in_heap {
+                        crate::descriptor::prefetch_record(table + u64::from(slot) * 32);
+                    }
+                }
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
                 let title = title(k);

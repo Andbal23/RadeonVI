@@ -134,6 +134,8 @@ On RDNA2 dGPUs (`gc 10.3.*`), `hwdetect.sh` also enables `LARP_RT_COPY_SRV=1` an
 | `LARP_PRELOAD_NO_DEPTH` | `drawn` | Preloads pipelines drawn in earlier runs, plus bake and cull pipelines, at startup. `auto` also preloads shadow casters (more RAM, longer startup). `off` disables the preload. The old `LARP_KEEP_DRAWN_PIPELINES=0` maps to `off`. |
 | `LARP_STREAM_THIN` | `off` | Streaming-pressure texture thinning (LarpCity #5691) drops far and middle streamed textures below the title's mip choice while the card is past its memory target. `off` keeps the title's choice, which preserves 4K parity. `pool` thins only on pool refusal storms. `on` is upstream's behaviour. |
 | `LARP_HITCH_MS` | `65` | Logs frames longer than this many milliseconds by category, including pipeline waits. Use it to find what causes 0.1% lows. |
+| `LARP_QUEUE_TIMES` | unset | `1` reports CPU wall times of queue calls without GPU timestamps. Translation is included in ExecuteCommandLists. Full card timing takes precedence. |
+| `LARP_THIN_AB_SECONDS` | unset | For profiling only. After 48 seconds, alternate scheduling in ABBA BAAB blocks of 5–120 seconds. Set `LARP_RECORD_AB=1` to compare descriptor prefetch instead, with both priority options off. |
 | `LARP_KEEP_GRAPHICS_PIPELINES` | unset | `base` keeps graphics pipelines resident after startup. `all` (or `1`) also keeps quad variants. Both stop at a 4 GiB memory floor. |
 | `LARP_PIPELINE_BANNER` | unset | `off` hides the pipeline-compilation banner. `startup` shows it only while startup compilation runs. |
 | `LARP_SUBMIT_AHEAD`, `LARP_OBJECT_DIRECT`, `LARP_GPU_DETILE`, `LARP_COMPACT_TEXTURES` | upstream defaults | Candidates for A/B runs only. None is a Linux default until measured. |

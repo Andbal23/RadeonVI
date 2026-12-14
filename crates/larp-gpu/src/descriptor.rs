@@ -1288,6 +1288,22 @@ fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
     &STRIPE[(slot ^ (slot >> 12) ^ (slot >> 24)) % STRIPES].0
 }
 
+// Cache hints only. read_record still performs both sequence checks and
+// loads the current record at the point of use.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(crate) fn prefetch_record(handle: u64) {
+    use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+    // SAFETY: SSE prefetch hints do not dereference these pointers in Rust.
+    // The caller limits the address to the descriptor heap.
+    unsafe {
+        _mm_prefetch::<_MM_HINT_T0>(stripe(handle).as_ptr().cast());
+        _mm_prefetch::<_MM_HINT_T0>(handle as *const i8);
+    }
+}
+
+pub(crate) static PREFETCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A write of the record at a handle under way ([`writing`]).
 pub(crate) struct Writing(&'static std::sync::atomic::AtomicU64);
 
