@@ -53,7 +53,7 @@
 //! architectures keep the `SeqCst` fence.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release};
+use std::sync::atomic::{AtomicU64, Ordering::Acquire, Ordering::Relaxed, Ordering::Release, Ordering::SeqCst};
 
 /// Bytes of a stripe: the heap's title range is cut into stripes of this
 /// size from address 0. 1 KiB cuts false-sharing CopyPending cascades on
@@ -278,6 +278,54 @@ impl WriteBucket {
 
 static WRITE_ORDER_BUCKETS: [WriteBucket; WRITE_BUCKETS] = [const { WriteBucket::new() }; WRITE_BUCKETS];
 
+/// Waiters past their spins and yields, asleep until woken ([`sleep_until`]).
+static SLEEPERS: AtomicU64 = AtomicU64::new(0);
+/// What the sleepers sleep on. A leaf lock: nothing is taken while it is
+/// held, and what a sleeper waits for is read from atomics alone.
+static WAKE: (std::sync::Mutex<()>, std::sync::Condvar) = (std::sync::Mutex::new(()), std::sync::Condvar::new());
+
+/// Sleeps until `ready`, woken by [`wake_sleepers`] after whatever makes it
+/// so was stored. In place of sleeping a millisecond at a time: the wait
+/// ends when the write it waits for does, and a writer that waits for its
+/// turn no longer keeps the writers behind it, and the cut behind them,
+/// waiting for the rest of its millisecond. The millisecond stays as the
+/// longest one wait goes without looking again.
+///
+/// No wake is lost: the sleeper counts itself before it looks (`SeqCst`),
+/// the waker stores before it reads the count (`SeqCst`), so one of the two
+/// sees the other; a waker that sees a sleeper takes the lock the sleeper
+/// looks under, so it notifies after the sleeper has either seen the store
+/// or begun to wait.
+#[cold]
+fn sleep_until(ready: impl Fn() -> bool) {
+    SLEEPERS.fetch_add(1, SeqCst);
+    let mut held = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    while !ready() {
+        held = WAKE
+            .1
+            .wait_timeout(held, std::time::Duration::from_millis(1))
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    drop(held);
+    SLEEPERS.fetch_sub(1, SeqCst);
+}
+
+/// Wakes the sleepers, after a store one of them may wait for (`SeqCst`).
+/// One load when nobody sleeps.
+#[inline]
+fn wake_sleepers() {
+    if SLEEPERS.load(SeqCst) != 0 {
+        wake_sleepers_slow();
+    }
+}
+
+#[cold]
+fn wake_sleepers_slow() {
+    let _held = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+    WAKE.1.notify_all();
+}
+
 /// Ticket reservations for one in-place write batch. Reserved non-blockingly
 /// under `FEED`, waited on and released outside `FEED`.
 pub(super) struct WriteTickets {
@@ -311,7 +359,7 @@ impl WriteTickets {
                     std::thread::yield_now();
                 } else {
                     slept = true;
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    sleep_until(|| done.load(SeqCst) == ticket);
                 }
             }
             if let Some(began) = began {
@@ -332,8 +380,9 @@ impl WriteTickets {
         }
         self.released = true;
         for &(bucket, ticket) in &self.tickets {
-            WRITE_ORDER_BUCKETS[bucket as usize].done.store(ticket + 1, Release);
+            WRITE_ORDER_BUCKETS[bucket as usize].done.store(ticket + 1, SeqCst);
         }
+        wake_sleepers();
     }
 }
 
@@ -493,7 +542,8 @@ fn wc_drain_fence() {
 /// fence elsewhere.
 pub(super) fn written(epoch: u64, n: usize) {
     wc_drain_fence();
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, SeqCst);
+    wake_sleepers();
 }
 
 /// Finishes a ticket-ordered in-place heap write batch with a single WC drain
@@ -501,8 +551,8 @@ pub(super) fn written(epoch: u64, n: usize) {
 /// and retires the `n` writes from `epoch`.
 pub(super) fn finish_write(mut tickets: WriteTickets, epoch: u64, n: usize) {
     wc_drain_fence();
+    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, SeqCst);
     tickets.release_now();
-    WRITING[(epoch & 1) as usize].fetch_sub(n as u64, Release);
 }
 
 /// Submission `number` is past its last take of the feed's copies, under the
@@ -600,10 +650,11 @@ fn wait_written_slow(writing: &AtomicU64) -> (bool, bool) {
             yields += 1;
             std::thread::yield_now();
         } else {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            sleep_until(|| writing.load(SeqCst) == 0);
+            return (true, true);
         }
     }
-    (true, yields >= 256)
+    (true, false)
 }
 
 /// The meter's line (`heapfeed::line`), when in use.
@@ -886,6 +937,41 @@ mod tests {
             let (x, y) = (order(a, a + a_len), order(b, b + b_len));
             assert!(x.0.iter().zip(y.0).any(|(p, q)| p & q != 0), "{a:#x}+{a_len:#x} {b:#x}+{b_len:#x}");
         }
+    }
+
+    #[test]
+    fn a_sleeping_waiter_is_woken_by_the_write_it_waits_for() {
+        // A writer holds bucket 20 long enough for the one behind it to go
+        // to sleep; the release wakes it, and it never runs ahead.
+        let mut first = super::reserve_write_order(of(&[20]));
+        first.wait();
+        let mut second = super::reserve_write_order(of(&[20]));
+        let released = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let behind = s.spawn(|| {
+                second.wait();
+                let after = released.load(std::sync::atomic::Ordering::SeqCst);
+                drop(second);
+                after
+            });
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            released.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(first);
+            assert!(behind.join().unwrap(), "the second write ran before the first was released");
+        });
+        // The cut's wait likewise: asleep until the epoch's bytes are written.
+        let epoch = super::EPOCH.load(super::SeqCst) & 1;
+        let writing = &super::WRITING[epoch as usize];
+        writing.fetch_add(1, super::SeqCst);
+        std::thread::scope(|s| {
+            let cut = s.spawn(|| super::wait_written_slow(writing));
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            writing.fetch_sub(1, super::SeqCst);
+            super::wake_sleepers();
+            let (yielded, slept) = cut.join().unwrap();
+            assert!(yielded && slept);
+        });
+        assert_eq!(writing.load(super::SeqCst), 0);
     }
 
     #[test]
