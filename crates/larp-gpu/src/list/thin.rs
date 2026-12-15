@@ -1331,6 +1331,19 @@ fn threads() -> usize {
     // (+2.20 FPS / +5.4%) because 10 translators oversubscribe 6 physical cores
     // alongside the Xbox title threads. Half logical cores (6 on 12T, 8 on 16T+)
     // keeps both title and translator threads off each other's cores.
+    //
+    // Under Wine on 12 threads and up: a third of them (4 on 12, 5 on 16).
+    // The frame there is a chain of waits (the title on the card, the
+    // submission on the translators), not a full CPU, and more translators
+    // only stand in the way of the title's recording threads. Measured
+    // 2026-12-15 on 8C/16T (Ryzen 7 5700X, RX 6800 XT, FSR FG 2x, about 6700
+    // draws a frame, two interleaved 100 s runs each): 8 translators 25.9 fps,
+    // 6 26.8, 5 27.8, 4 28.6; the change between frame times (95th percentile)
+    // stays near 8 ms down to 5 and doubles at 4. Upstream PR #2727 measured
+    // 4 against 6 on 6C/12T and took the same third.
+    if cpus >= 12 && crate::host::on_wine() {
+        return (cpus / 3).clamp(4, 8);
+    }
     (cpus / 2).clamp(2, 8)
 }
 

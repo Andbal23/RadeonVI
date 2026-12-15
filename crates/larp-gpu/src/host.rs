@@ -16018,6 +16018,8 @@ struct Meter {
     presented: Option<std::time::Instant>,
     intervals: Vec<u32>,
     prep_copies: HitchCopies,
+    /// The hitch slots' microseconds summed since the last 5 s report.
+    budget_us: [u64; 10],
     back_copies: HitchCopies,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -16036,6 +16038,7 @@ impl Meter {
             presented: None,
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
+            budget_us: [0; 10],
             back_copies: HitchCopies::default(),
             caption: None,
             plots: Plots::new(),
@@ -16090,6 +16093,9 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        for (sum, us) in self.budget_us.iter_mut().zip(h_us) {
+            *sum += us;
+        }
         #[cfg(feature = "diagnostics")]
         let fence_waits = crate::fence::waits::drain();
         let drawn_now = crate::draw::drawn();
@@ -16462,6 +16468,13 @@ impl Meter {
             tracing::info!(
                 "  prep breakdown (ms/frame): early_send={:.2} ask_once={:.2} run_def={:.2} flush_snap={:.2} tex_send={:.2} small_heap={:.2} card_before={:.2}",
                 pb[0], pb[1], pb[2], pb[3], pb[4], pb[5], pb[6],
+            );
+            // Samples overlap across threads and nested waits: a guide to
+            // where a frame's time goes, not a sum of it.
+            let fb = std::mem::take(&mut self.budget_us).map(|us| us as f64 / 1e3 / report_frames);
+            tracing::info!(
+                "  frame budget (ms/frame, overlapping): present={:.2} fg={:.2} prep={:.2} pre_prep={:.2} gpu_wait={:.2} thin_wait={:.2} reflex={:.2} frame_wait={:.2} heapfeed={:.2} pso_wait={:.2}",
+                fb[0], fb[1], fb[2], fb[3], fb[4], fb[5], fb[6], fb[7], fb[8], fb[9],
             );
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {

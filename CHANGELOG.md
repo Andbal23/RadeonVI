@@ -1,5 +1,13 @@
 # Changelog
 
+## RadeonVI 0.8.6
+
+- **Fewer list translators under Wine on 12 threads and up (a third of the logical processors: 4 on 12, 5 on 16; was half, 6 and 8):**
+  - A profile of a run showed neither the CPU nor the GPU full: the frame is a chain of waits (the title on the card, the submission on the translators), and translators beyond a third stand in the way of the title's recording threads.
+  - Measured on 8C/16T (Ryzen 7 5700X, RX 6800 XT, 3440x1440, FSR Performance, FG 2x, about 6700 draws a frame, two interleaved 100 s automated runs each): 8 translators 25.9 fps, 6 26.8, 5 27.8, 4 28.6. The change between frame times (95th percentile) stays near 8 ms down to 5 translators and doubles at 4. One more run with the new default gave 26.8 fps: runs drift by about 1.5 fps over an afternoon. Not yet measured in heavy city driving.
+  - `LARP_THIN_THREADS=<n>` still sets the count.
+- **`frame budget (ms/frame, overlapping)` line in the 5 s log:** time in `Present`, frame generation, preparation, before preparation, waiting for the GPU, waiting for list translation, Reflex, the frame cap, the fed heap and pipelines. The samples overlap across threads, so they do not add up to the frame.
+
 ## RadeonVI 0.8.5
 
 - **`SendPrep` splits again (it had been off since 0.8.3):**
