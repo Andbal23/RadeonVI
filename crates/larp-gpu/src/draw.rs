@@ -813,6 +813,23 @@ impl<T> IndirectSpan<T> {
     }
 }
 
+impl IndirectSpan {
+    /// Resolve one valid indirect-argument span for the current descriptor
+    /// sequence and frame. The resulting entry owns its `Arc`, so callers can
+    /// borrow its shadow without repeating the memo's clone/drop cycle.
+    fn find(address: u64, len: u64, seq: u64, frame: u64) -> Option<Self> {
+        let end = address.checked_add(len.max(1))?;
+        let (shadow, from, until, entry_end) = if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+            // The fed heap has one stable copy. Keep an exact span: descriptor
+            // sequence/frame invalidation still prevents a stale cache entry.
+            (std::sync::Arc::clone(fed), address, address.saturating_add(1), end)
+        } else {
+            crate::shadow::try_find_with_span(address, len).ok().flatten()?
+        };
+        Some(Self { seq, frame, from, until, entry_end, shadow })
+    }
+}
+
 /// Cached zero-GS expanded indirect argument record on the current host list.
 struct RectIndirectCache {
     list_id: u64,
@@ -869,7 +886,6 @@ enum Asker {
     RootCbv,
     ViewBias,
     Constants,
-    Indirect,
     /// A buffer view of a table, resolved by `buffer_copy` (one or two
     /// finds).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -888,7 +904,6 @@ impl Asker {
             Asker::RootSrv => "a root shader resource view",
             Asker::ViewBias => "a root view's bias",
             Asker::Constants => "a table's constant view",
-            Asker::Indirect => "indirect arguments or count",
             Asker::TableView => "a table's buffer view",
         }
     }
@@ -10891,27 +10906,45 @@ impl State {
             return false;
         }
         let (arguments, len, count) = (records.address, records.bytes, records.counter);
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
-            setup_failed("arguments outside title buffers");
-            return false;
-        };
-        let counter = match count {
-            Some(at) => match self.memo.find(at, 4, Asker::Indirect) {
-                Some(s) => Some((s, at)),
-                None => {
+        let seq = crate::descriptor::stage::seq();
+        let frame = crate::frame::current();
+        let arguments_end = arguments.checked_add(len.max(1));
+        let arguments_cached = arguments_end.is_some_and(|end| {
+            self.last_indirect_args.as_ref().is_some_and(|entry| entry.matches(seq, frame, arguments, end))
+        });
+        if !arguments_cached {
+            let Some(entry) = IndirectSpan::find(arguments, len, seq, frame) else {
+                setup_failed("arguments outside title buffers");
+                return false;
+            };
+            self.last_indirect_args = Some(entry);
+        } else if let Some(entry) = &self.last_indirect_args {
+            entry.shadow.used_again();
+        }
+        if let Some(at) = count {
+            let count_cached = at.checked_add(4).is_some_and(|end| {
+                self.last_indirect_count.as_ref().is_some_and(|entry| entry.matches(seq, frame, at, end))
+            });
+            if !count_cached {
+                let Some(entry) = IndirectSpan::find(at, 4, seq, frame) else {
                     setup_failed("count outside title buffers");
                     return false;
-                }
-            },
-            None => None,
-        };
+                };
+                self.last_indirect_count = Some(entry);
+            } else if let Some(entry) = &self.last_indirect_count {
+                entry.shadow.used_again();
+            }
+        }
         // Keep the refresh, bounds checks, capture and dispatch on the same record.
+        let args_span = self.last_indirect_args.as_ref().unwrap().shadow.span();
         let water = if kind == DISPATCH && max == 1 && count.is_none() {
-            self.water_arguments(p, &records, args.span())
+            self.water_arguments(p, &records, args_span)
         } else {
             None
         };
         let arguments = water.as_ref().map_or(arguments, |r| r.address);
+        let args = &self.last_indirect_args.as_ref().unwrap().shadow;
+        let counter = count.map(|at| (&self.last_indirect_count.as_ref().unwrap().shadow, at));
         let offset = args.offset(arguments);
         if !crate::indirect::aligned_offsets(offset, counter.as_ref().map(|(s, at)| s.offset(*at))) {
             setup_failed("unaligned host argument or count offset");
