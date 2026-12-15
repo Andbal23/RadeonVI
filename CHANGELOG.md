@@ -1,5 +1,15 @@
 # Changelog
 
+## RadeonVI 0.8.5
+
+- **`SendPrep` splits again (it had been off since 0.8.3):**
+  - Since 0.8.3 weighs Promoted Bindings' tiny fills and snapshots by their bytes, a call weighs about 30 to 40, so no call reached the fixed threshold of 256 that 0.8.4 restored: `split_calls` stayed 0 through a whole play session and the CPU/GPU overlap was lost.
+  - The threshold now follows the frames: three quarters of the smoothed weight of a frame's heaviest call, never under 16, and at most 2 calls are split per frame (each split is one more submission to the host queue). `LARP_SEND_AS_PREPARED_MIN_WEIGHT=<n>` still sets a fixed threshold without the per-frame limit.
+  - The 5 s `send as prepared` line also reports the weights: the threshold in use, the smoothed and the heaviest call, and how many calls reached 8, 16, 32, 64, 128 and 256.
+  - Measured in one automated run (RX 6800 XT, 3440x1440, FSR Performance, FG 2x, 4300 to 6400 draws a frame): about 2 split calls a frame, 1.1 to 1.4 ms a frame of preparation overlapped with the GPU, 0.13 to 0.15 ms a frame spent planning, `order_violations=0`, `sent_with_unsent_dependency=0`. Not yet measured in heavy city driving, and no frame-rate comparison was made.
+
+9 `sendprep::` tests passed under Wine.
+
 ## RadeonVI 0.8.4
 
 - **AMD official `FfxFrameInterpolationSwapChain` (`LARP_FSR_SWAPCHAIN=1`, HUD-less + async compute):**

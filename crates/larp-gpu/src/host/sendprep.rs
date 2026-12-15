@@ -24,18 +24,68 @@ const OFF: u8 = 0;
 const REPORT: u8 = 1;
 const LIVE: u8 = 2;
 
-/// A call below this weight (steps and 64 KiB units of bytes) is not split.
-/// Now that tiny Promoted Bindings `FillTable`/`FillUpload` steps are weighted
-/// by 4 KiB chunks instead of +1 each, 256 splits only the 1-2 heaviest calls
-/// per frame (`LARP_SEND_AS_PREPARED_MIN_WEIGHT`).
-fn min_weight() -> u64 {
-    static MIN: OnceLock<u64> = OnceLock::new();
+/// `LARP_SEND_AS_PREPARED_MIN_WEIGHT`: a call below this weight (steps and
+/// units of bytes) is not split. Unset, the threshold follows the frames
+/// ([`threshold_of`]): with promoted bindings' tiny fills and snapshots
+/// weighed by their bytes, no fixed weight fits both a light and a heavy scene.
+fn fixed_min_weight() -> Option<u64> {
+    static MIN: OnceLock<Option<u64>> = OnceLock::new();
     *MIN.get_or_init(|| {
         std::env::var("LARP_SEND_AS_PREPARED_MIN_WEIGHT")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(256)
     })
+}
+
+/// No call lighter than this is split, however light the frames are (menus).
+const FLOOR: u64 = 16;
+/// The most calls planned for a split in one frame without a fixed threshold.
+/// Each split is one more submission to the host queue, which under Wine
+/// costs about as much as a light call's preparation.
+const SPLITS_PER_FRAME: u64 = 2;
+
+static FRAME: AtomicU64 = AtomicU64::new(0);
+/// The heaviest call of the frame so far.
+static FRAME_HEAVIEST: AtomicU64 = AtomicU64::new(0);
+/// The frames' heaviest call, smoothed ([`blend`]).
+static TYPICAL: AtomicU64 = AtomicU64::new(0);
+static FRAME_SPLITS: AtomicU64 = AtomicU64::new(0);
+
+/// The smoothed heaviest call after a frame whose heaviest weighed `heaviest`.
+fn blend(typical: u64, heaviest: u64) -> u64 {
+    if typical == 0 { heaviest } else { (3 * typical + heaviest) / 4 }
+}
+
+/// The threshold that leaves only calls near the frames' heaviest to split.
+fn threshold_of(typical: u64) -> u64 {
+    (typical - typical / 4).max(FLOOR)
+}
+
+/// Whether a call of `weight` (weighed in full) is to be planned for a
+/// split, and the threshold it was held against.
+fn heavy(weight: u64) -> (bool, u64) {
+    if let Some(fixed) = fixed_min_weight() {
+        return (weight >= fixed, fixed);
+    }
+    let frame = crate::frame::current();
+    if FRAME.swap(frame, Relaxed) != frame {
+        let heaviest = FRAME_HEAVIEST.swap(0, Relaxed);
+        if heaviest != 0 {
+            TYPICAL.store(blend(TYPICAL.load(Relaxed), heaviest), Relaxed);
+        }
+        FRAME_SPLITS.store(0, Relaxed);
+    }
+    FRAME_HEAVIEST.fetch_max(weight, Relaxed);
+    let threshold = threshold_of(TYPICAL.load(Relaxed));
+    if weight < threshold {
+        return (false, threshold);
+    }
+    (FRAME_SPLITS.fetch_add(1, Relaxed) < SPLITS_PER_FRAME, threshold)
+}
+
+/// What a call is weighed up to: with a fixed threshold no further.
+fn weigh_to() -> u64 {
+    fixed_min_weight().unwrap_or(u64::MAX)
 }
 
 /// Boundaries looked at and found not closed, at most, in one call.
@@ -55,7 +105,7 @@ fn mode() -> u8 {
             tracing::info!(
                 mode = name(m),
                 parts = parts(),
-                min_weight = min_weight(),
+                min_weight = %fixed_min_weight().map_or_else(|| "auto".to_owned(), |w| w.to_string()),
                 "send as prepared: {}",
                 if m == REPORT {
                     "groups planned and timed, behaviour unchanged"
@@ -129,6 +179,24 @@ static FIRST_FRAME: AtomicU64 = AtomicU64::new(0);
 
 fn add(i: usize, n: u64) {
     TOTAL[i].fetch_add(n, Relaxed);
+}
+
+/// The weights of the calls weighed since the last line: the heaviest, and
+/// how many reached each of [`WEIGHT_STEPS`]. With a fixed threshold a call
+/// is weighed only up to it, so its weight here is then a lower bound.
+const WEIGHT_STEPS: [u64; 6] = [8, 16, 32, 64, 128, 256];
+static WEIGHT_MAX: AtomicU64 = AtomicU64::new(0);
+static WEIGHT_AT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+fn note_weight(weight: u64) -> u64 {
+    WEIGHT_MAX.fetch_max(weight, Relaxed);
+    for (at, &step) in WEIGHT_AT.iter().zip(&WEIGHT_STEPS) {
+        if weight < step {
+            break;
+        }
+        at.fetch_add(1, Relaxed);
+    }
+    weight
 }
 
 /// Says a must-be-zero event, the first few times.
@@ -419,7 +487,7 @@ fn plan_detached_with(
 /// Plans the cuts of `lists` (the call's lists that run at once).
 #[cfg(test)]
 fn plan(lists: &[This]) -> Plan {
-    plan_with(lists, min_weight())
+    plan_with(lists, fixed_min_weight().unwrap_or(256))
 }
 
 fn plan_with(lists: &[This], threshold: u64) -> Plan {
@@ -568,8 +636,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         add(SMALL, 1);
         return false;
     }
-    let threshold = min_weight();
-    if quick_weight(lists, threshold) < threshold {
+    let (heavy, threshold) = heavy(note_weight(quick_weight(lists, weigh_to())));
+    if !heavy {
         add(SMALL, 1);
         return false;
     }
@@ -680,8 +748,8 @@ pub(crate) fn execute_detached(
         host.execute_late(taken, order, queue, [0; 2]);
         return;
     }
-    let threshold = min_weight();
-    if quick_weight_detached(&taken, threshold) < threshold {
+    let (heavy, threshold) = heavy(note_weight(quick_weight_detached(&taken, weigh_to())));
+    if !heavy {
         add(SMALL, 1);
         host.execute_late(taken, order, queue, [0; 2]);
         return;
@@ -911,13 +979,16 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
     let per = |n: u64| n as f64 / frames;
     let ms = |us: u64| us as f64 / 1e3 / frames;
     let outside = if d[SUBMITS] == 0 { 0.0 } else { d[OUTSIDE_US] as f64 / 1e3 / d[SUBMITS] as f64 };
+    let heaviest = WEIGHT_MAX.swap(0, Relaxed);
+    let at: [u64; 6] = std::array::from_fn(|i| WEIGHT_AT[i].swap(0, Relaxed));
     tracing::info!(
         "send as prepared (LARP_SEND_AS_PREPARED={}) {when}: frames={frames:.0} calls={} split_calls={} small_calls={} \
          groups_per_frame={:.2} sent_early_per_frame={:.2} ms_gained_per_frame={:.2} ({}) \
          outside_steps_ms_per_submission={outside:.3} submissions={} plan_check_ms_per_frame={:.3} \
          later_groups_waited_for_flights={} unmatched={}; cut-offs: named_twice={} run={} title_write={} read_refresh={} \
          read_fill={} read_host={} read_copy={} targets_missed={} readback={}; must be zero: order_violations={} \
-         sent_with_unsent_dependency={}",
+         sent_with_unsent_dependency={}; weights: min_weight={} typical_heaviest={} heaviest={heaviest} at_least_8={} at_least_16={} \
+         at_least_32={} at_least_64={} at_least_128={} at_least_256={}",
         name(mode()),
         d[CALLS],
         d[SPLIT],
@@ -945,12 +1016,38 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
         d[CUT_READBACK],
         d[ORDER_BAD],
         d[DEP_UNSENT],
+        fixed_min_weight().unwrap_or_else(|| threshold_of(TYPICAL.load(Relaxed))),
+        TYPICAL.load(Relaxed),
+        at[0],
+        at[1],
+        at[2],
+        at[3],
+        at[4],
+        at[5],
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_threshold_follows_the_frames_heaviest_call_and_has_a_floor() {
+        assert_eq!(threshold_of(0), FLOOR);
+        assert_eq!(threshold_of(8), FLOOR);
+        assert_eq!(threshold_of(200), 150);
+        // The first frame sets it; later ones move it a quarter of the way.
+        assert_eq!(blend(0, 120), 120);
+        assert_eq!(blend(120, 200), 140);
+        assert_eq!(blend(120, 40), 100);
+        // A steady scene's heaviest call stays over its own threshold.
+        let mut typical = 0;
+        for _ in 0..32 {
+            typical = blend(typical, 96);
+        }
+        assert_eq!(typical, 96);
+        assert!(96 >= threshold_of(typical) && 64 < threshold_of(typical));
+    }
 
     #[test]
     fn sample_only_live_endpoints_but_keep_every_report_boundary() {
