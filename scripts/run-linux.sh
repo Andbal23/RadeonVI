@@ -527,6 +527,11 @@ export LARP_SEPARATE_UI_4K="${LARP_SEPARATE_UI_4K:-1}"
 export LARP_VSYNC="${LARP_VSYNC:-0}"
 export LARP_NO_TEARING="${LARP_NO_TEARING:-1}"
 export LARP_OPT_FEED_UNLOCKED="${LARP_OPT_FEED_UNLOCKED:-0}"
+# Experimental default for the tested RDNA2 tier. Explicit 0 restores separate lists.
+if [[ "${HW_GPU_GEN:-}" == rdna2 && "${HW_TIER:-}" == t1 ]]; then
+    export LARP_COALESCE_THIN_LISTS="${LARP_COALESCE_THIN_LISTS:-10}"
+fi
+export LARP_SENDPREP_CACHE_WEIGHT="${LARP_SENDPREP_CACHE_WEIGHT:-0}"
 export LARP_HEAP_GAP="${LARP_HEAP_GAP:-4096}"
 export LARP_ASYNC_COMPUTE="${LARP_ASYNC_COMPUTE:-1}"
 export LARP_AMD_GRAPHICS_REPLACE="${LARP_AMD_GRAPHICS_REPLACE:-1}"

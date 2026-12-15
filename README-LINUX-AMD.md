@@ -89,9 +89,22 @@ Further checks on 2026-12-14 (RX 6800 XT, Ryzen 7 5700X, kernel 7.3 zen, 1440p t
 6. **Native Wayland HDR10, HDR10 Screenshots & Fixed FSR 3.1.6 FG:**  
    Launches directly via `winewayland.drv` + `VkLayer_GE_hdr_colorspace` + `DXVK_HDR=1` (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`), includes ST.2084 PQ-tonemapped 4K HDR10 PNG capture in `crates/larp-gpu/src/capture.rs` (`--capture-screenshots`, `has_4k_evidence: true` in PortWatch Lab bundles), and feeds true simulation `title.frame_ms` + `meters` fallback (`1.0`) into `fsrfg::Prepare` to eliminate FG disocclusion shimmer.
 
-### Linux Defaults and Diagnostic Switches (`RadeonVI v0.7.6`)
+### Linux Defaults and Diagnostic Switches
 
 `scripts/run-linux.sh` sources `scripts/lib/hwdetect.sh` and `scripts/lib/fsr4.sh` and sets each value below only when the variable is not already set (`${VAR:-tier}`). Override one with `VAR=value ./scripts/run-linux.sh ...`.
+
+#### GPU experiments in v0.8.7
+
+Set one variable before launch and restart the game between comparisons. The Linux launch script enables list coalescing on tier 1 RDNA2 only. Set `LARP_COALESCE_THIN_LISTS=0` to disable it. The startup log for deferred lists records the limit. SendPrep weight caching defaults to off.
+
+| Environment variable | Effect |
+| --- | --- |
+| `LARP_COALESCE_THIN_LISTS=10` | Combines eligible adjacent lists and raises the handoff threshold from 384 to 768 words. Use 2–32 for a specific limit or 1 for 10. |
+| `LARP_SENDPREP_CACHE_WEIGHT=1` | Caches preparation weights to avoid rescanning steps on submission. |
+
+For a separate timing run, set `LARP_FENCE_TRACE=1` with info logging and run
+`python3 scripts/fence-trace.py game.log --min-draws 9000 --max-draws 12000`.
+The trace adds overhead. GPU spans can include stalls and exclude work on other queues.
 
 #### Hardware Tiers (`scripts/lib/hwdetect.sh`)
 
