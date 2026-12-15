@@ -1793,6 +1793,11 @@ pub(crate) fn disable_thread_power_throttling() {
     }
 }
 
+/// Per-stage submission preparation time (microseconds) since the last 5s report:
+/// 0 early_send, 1 ask_once, 2 run_deferred+preludes, 3 flush+snapshots,
+/// 4 pieces+tex_send, 5 small+heap_send, 6 card_before.
+static PREP_BREAKDOWN: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+
 /// Per-frame microsecond breakdown slots for hitch diagnostics (`LARP_HITCH_MS`).
 pub(crate) const HITCH_PRESENT: usize = 0;
 pub(crate) const HITCH_DLSSFG: usize = 1;
@@ -11794,6 +11799,7 @@ impl Host {
         // Drain the heap while the CPU is still preparing. The late drain
         // covers writes announced during preparation. It can share the copy
         // fence with this drain if neither needs an early graphics wait.
+        let pb_t0 = started;
         if crate::heapfeed::queued() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.heap_send(this_submission, prelude_sends.as_mut());
@@ -11808,6 +11814,8 @@ impl Host {
             }
             self.signal_copies();
         }
+        let pb_t1 = std::time::Instant::now();
+        PREP_BREAKDOWN[0].fetch_add((pb_t1 - pb_t0).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
@@ -11882,6 +11890,8 @@ impl Host {
             SUBMIT_RANGES.set(ranges);
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
+        let pb_t2 = std::time::Instant::now();
+        PREP_BREAKDOWN[1].fetch_add((pb_t2 - pb_t1).as_micros() as u64, Ordering::Relaxed);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]).
         let mut ends = SUBMIT_ENDS.take();
@@ -11999,6 +12009,8 @@ impl Host {
             crate::copyback::behind(self, runs, this_submission, &mut noted.moves, &mut tail);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        let pb_t3 = std::time::Instant::now();
+        PREP_BREAKDOWN[2].fetch_add((pb_t3 - pb_t2).as_micros() as u64, Ordering::Relaxed);
         batch.flush();
         let card_copies = std::mem::take(&mut batch.card_copies);
         // Only empty containers survive. All parallel refreshes have joined.
@@ -12033,6 +12045,8 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission.
+        let pb_t4 = std::time::Instant::now();
+        PREP_BREAKDOWN[3].fetch_add((pb_t4 - pb_t3).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         self.pieces_send(this_submission);
         // Textures of the title's events (`crate::texevents`): their copies
@@ -12086,6 +12100,8 @@ impl Host {
         crate::shadow::object_check_sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
+        let pb_t5 = std::time::Instant::now();
+        PREP_BREAKDOWN[4].fetch_add((pb_t5 - pb_t4).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut());
@@ -12113,6 +12129,8 @@ impl Host {
         // likewise ahead of the lists (larpcity/larp#5693).
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let pb_t6 = std::time::Instant::now();
+        PREP_BREAKDOWN[5].fetch_add((pb_t6 - pb_t5).as_micros() as u64, Ordering::Relaxed);
         let back = declared_writes(runs, &copies.writes);
         copies.reset();
         SUBMIT_COPIES.set(copies);
@@ -12131,6 +12149,7 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        PREP_BREAKDOWN[6].fetch_add((prepared - pb_t6).as_micros() as u64, Ordering::Relaxed);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -15754,7 +15773,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-fn buffers() -> u32 {
+fn buffers(is_amd: bool) -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
         return crate::streamline::buffers();
     }
@@ -15765,10 +15784,12 @@ fn buffers() -> u32 {
     {
         return n;
     }
-    // VODKA drives FSR/XeSS Frame Generation in NO_SWAP_CHAIN mode with its own
-    // manual Present pacer; 3 swapchain backbuffers let the CPU race ahead by
-    // an extra frame when CPU-bound on Linux/Wine, causing sawtooth frame
-    // bunching. Keep 2 by default (LARP_SWAPCHAIN_BUFFERS=3 remains opt-in).
+    // AMD's FfxFrameInterpolationSwapChain holds real + interpolated + queued
+    // backbuffers on its own presentation thread and benefits from 3 buffers.
+    // Plain / NO_SWAP_CHAIN mode keeps 2 buffers to prevent CPU-bound bunching.
+    if crate::fsrfg_sc::live() || crate::fsrfg_sc::wanted(is_amd) {
+        return 3;
+    }
     BUFFERS
 }
 
@@ -16431,11 +16452,16 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let pb = PREP_BREAKDOWN.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e3 / report_frames);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions",
                 making = crate::pipeline::making(),
+            );
+            tracing::info!(
+                "  prep breakdown (ms/frame): early_send={:.2} ask_once={:.2} run_def={:.2} flush_snap={:.2} tex_send={:.2} small_heap={:.2} card_before={:.2}",
+                pb[0], pb[1], pb[2], pb[3], pb[4], pb[5], pb[6],
             );
             crate::cardzones::report();
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -16582,10 +16608,11 @@ impl Host {
             invalidate_target_views();
             crate::dlssfg::before_resize();
             crate::framewarp::before_resize();
+            crate::fsrfg_sc::resizing();
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
-                    .ResizeBuffers(buffers(), width, height, format, swap_chain_flags())
+                    .ResizeBuffers(buffers(self.is_amd()), width, height, format, swap_chain_flags())
             };
             match resized {
                 Ok(()) => {
@@ -16629,8 +16656,10 @@ impl Host {
         let read_now = crate::capture::wanted(frame) || crate::capture::listed(frame);
         let laid: Vec<crate::dlssfg::Over> = over.iter().map(|plane| (plane.0, plane.1)).collect();
         let xefg = crate::xefg::presents();
+        let fsrfg_sc = crate::fsrfg_sc::live();
         let dlssfg_t0 = std::time::Instant::now();
-        let dlssfg_presented = !xefg && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
+        let dlssfg_presented =
+            !xefg && !fsrfg_sc && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, size, size, format, read_now);
         note_hitch_us(HITCH_DLSSFG, dlssfg_t0.elapsed().as_micros() as u64);
         if dlssfg_presented {
             p.meter.frame(p.hwnd);
@@ -16688,7 +16717,7 @@ impl Host {
             // scene before `planes::record` and `overlay::record` composite the
             // HUD/UI unwarped on top.
             let sl_warped = crate::dlssfg::take_streamline_warped();
-            let direct_warped = if sl_warped.is_none() && !xefg && crate::framewarp::active() {
+            let direct_warped = if sl_warped.is_none() && !xefg && !fsrfg_sc && crate::framewarp::active() {
                 crate::dlssfg::take_for_framewarp().and_then(|fw_in| {
                     let mut work = crate::framewarp::WarpWork::default();
                     let target = crate::framewarp::record_warp(
@@ -16802,6 +16831,11 @@ impl Host {
                 leave_dxgi_fullscreen(&p.swap_chain);
                 if xefg {
                     crate::xefg::before_present();
+                } else if fsrfg_sc {
+                    // When HUD/UI planes are overlaid onto `back`, `copy_src` is
+                    // the clean HUD-less 3D scene in its resting COMMON layout.
+                    let hudless = (!over.is_empty()).then_some((copy_src, crate::ffx::STATE_COMMON));
+                    crate::fsrfg_sc::before_present(self, [width, height], format, hudless);
                 }
                 let (sync_interval, flags) = present_params();
                 let present_t0 = std::time::Instant::now();
@@ -16897,7 +16931,7 @@ impl Host {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: buffers(),
+                BufferCount: buffers(self.is_amd()),
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: swap_chain_flags().0 as u32,
                 ..Default::default()
@@ -16906,6 +16940,15 @@ impl Host {
                 crate::xefg::swap_chain(&factory, &self.device, &self.queues[crate::queues::GRAPHICS], hwnd, &desc)
             {
                 intel
+            } else if let Some(amd_sc) = crate::fsrfg_sc::create_swap_chain(
+                &self.device,
+                &self.queues[crate::queues::GRAPHICS],
+                &factory,
+                hwnd,
+                &desc,
+                self.is_amd(),
+            ) {
+                amd_sc
             } else {
                 factory
                     .CreateSwapChainForHwnd(&self.queues[crate::queues::GRAPHICS], hwnd, &desc, None, None)?

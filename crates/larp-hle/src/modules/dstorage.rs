@@ -577,6 +577,11 @@ fn streaming_workers(base: usize, parallelism: usize, ecores: usize) -> usize {
         base.min(ecores)
     } else if parallelism <= 12 {
         base.min(2)
+    } else if parallelism <= 16 {
+        // On 8C/16T non-hybrid CPUs, keep 5 primary NORMAL workers (plus up to
+        // 2 BELOW_NORMAL burst workers) so fast-driving I/O decompression never
+        // starves Host::submit, thin translators, and the 8 recording threads.
+        base.min(5)
     } else {
         base
     }
@@ -1988,7 +1993,8 @@ mod queue_tests {
         assert_eq!(streaming_workers(1, 1, 0), 1);
         assert_eq!(streaming_workers(2, 2, 0), 2);
         assert_eq!(streaming_workers(12, 12, 6), 6);
-        assert_eq!(streaming_workers(12, 16, 0), 12);
+        assert_eq!(streaming_workers(12, 16, 0), 5);
+        assert_eq!(streaming_workers(12, 24, 0), 12);
         assert_eq!(dstorage_workers_for(Some(15), 16), 4);
         assert_eq!(dstorage_workers_for(Some(16), 16), 4);
         assert_eq!(dstorage_workers_for(Some(17), 16), 6);

@@ -281,6 +281,40 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
     if (1..=3).contains(&generated) { generated + 1 } else { 0 }
 }
 
+/// Number of generated frames currently requested (`0` when off).
+pub(crate) fn asked_count() -> u32 {
+    ASKED.load(Relaxed)
+}
+
+/// True when FSR frame generation is requested at startup (either explicitly
+/// via `frame_generator = fsr` / `LARP_FRAME_GENERATOR=fsr` or auto on an AMD
+/// GPU) and frame generation is enabled (`ASKED > 0` or `LARP_FRAME_GENERATION`).
+pub(crate) fn asked_fsr_swapchain(is_amd: bool) -> bool {
+    let gen_asked = ASKED_GENERATOR.load(Relaxed);
+    let env_gen = std::env::var("LARP_FRAME_GENERATOR")
+        .ok()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let is_fsr = match gen_asked {
+        2 => true,
+        1 | 3 => false,
+        _ => env_gen == "fsr" || ((env_gen.is_empty() || env_gen == "auto") && is_amd),
+    };
+    if !is_fsr {
+        return false;
+    }
+    if ASKED.load(Relaxed) > 0 {
+        return true;
+    }
+    let fg_env = std::env::var("LARP_FRAME_GENERATION")
+        .ok()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    !matches!(fg_env.as_str(), "" | "off" | "0" | "false" | "no")
+}
+
 fn unavailable_status(why: &str) -> String {
     if let Some(reason) = why
         .strip_prefix("DLSS: ")
@@ -304,6 +338,15 @@ pub fn status() -> String {
                 format!("Intel XeSS {version} {shown}x generates (chosen at startup){cap_note}; these entries count in a run without it.")
             }
             None => format!("Intel XeSS frame generation is on (chosen at startup){cap_note}, waiting for the upscaler's frames; these entries count in a run without it."),
+        };
+    }
+    if let Some((version, shown)) = crate::fsrfg_sc::status() {
+        return if shown > 1 {
+            format!("AMD FSR {version} {shown}x generates (FfxFrameInterpolationSwapChain, HUD-less, async compute).")
+        } else if asked() > 0 {
+            format!("AMD FSR {version} swap chain ready (waiting for upscaler inputs).")
+        } else {
+            String::new()
         };
     }
     let asked = asked();
@@ -687,7 +730,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
 }
 
 fn wants_inputs() -> bool {
-    generated_each() != 0 || crate::xefg::presents() || crate::framewarp::wants_inputs() || crate::dlss::nr::epoch() != 0
+    generated_each() != 0
+        || crate::xefg::presents()
+        || (crate::fsrfg_sc::live() && asked() != 0)
+        || crate::framewarp::wants_inputs()
+        || crate::dlss::nr::epoch() != 0
 }
 
 // CopyResource reads every mip, slice and plane. The submitted layout alone
@@ -955,6 +1002,53 @@ pub(crate) fn release_nr_inputs() {
         // resources until the corresponding fences pass.
         held(&COPIES).clear();
     }
+}
+
+/// Inputs of the last submitted frame for AMD's `FfxFrameInterpolationSwapChain`
+/// (`crate::fsrfg_sc`). Copies rest in [`INPUT_REST`] (`NON_PIXEL_SHADER_RESOURCE`,
+/// matching `ffx::STATE_COMPUTE_READ`).
+pub(crate) struct FsrScInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    pub(crate) render: [u32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) jitter: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    pub(crate) depth_infinite: bool,
+    pub(crate) vectors_jittered: bool,
+    pub(crate) vectors_at_output: bool,
+    pub(crate) planes: [f32; 2],
+    pub(crate) fov: f32,
+    pub(crate) meters: f32,
+    pub(crate) axes: [[f32; 3]; 4],
+    pub(crate) keep: Box<dyn std::any::Any + Send>,
+}
+
+/// Takes the submitted upscaler inputs for `crate::fsrfg_sc`.
+pub(crate) fn take_for_fsrfg_sc() -> Option<FsrScInputs> {
+    let i = take_submitted()?;
+    let view = i.camera.as_ref().and_then(|c| View::of(c, &i))?;
+    let axes = view.axes();
+    Some(FsrScInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        render: i.render,
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        jitter: i.jitter,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        depth_infinite: i.depth_infinite,
+        vectors_jittered: i.vectors_jittered,
+        vectors_at_output: i.vectors_at_output,
+        planes: i.planes,
+        fov: i.fov,
+        meters: i.meters,
+        axes,
+        keep: Box::new(i.copies),
+    })
 }
 
 /// The inputs of the last frame submitted, taken. Our copies rest in [`INPUT_REST`] between lists.

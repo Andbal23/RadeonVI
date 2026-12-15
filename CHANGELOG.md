@@ -1,5 +1,16 @@
 # Changelog
 
+## RadeonVI 0.8.4
+
+- **AMD official `FfxFrameInterpolationSwapChain` (`LARP_FSR_SWAPCHAIN=1`, HUD-less + async compute):**
+  - Ported `fsrfg_sc.rs` from `freaky-larp 3.0.6` (`e99f6e1`) so AMD GPUs with FSR Frame Generation enabled at startup automatically use AMD's native `FfxFrameInterpolationSwapChain` proxy swap chain (3 backbuffers, hardware flip pacing, `allow_async = true` compute optical flow + interpolation, and HUD-less 3D scene composition so the minimap/HUD never ghosts or warps).
+  - Automatically disabled when Frame Generation is off (e.g. PortWatch Lab runs) or when `LARP_FSR_SWAPCHAIN=0` is set.
+- **Restored `SendPrep` CPU/GPU overlap (`min_weight = 256`):**
+  - Now that Promoted Bindings `FillTable`/`FillUpload` steps are weighted by 4 KiB chunks (`v0.8.3`), restoring `LARP_SEND_AS_PREPARED_MIN_WEIGHT` to `256` (with `parts = 2` on `<=16T`) brings `SendPrep` back from `0` splits to splitting only the 1–2 heaviest calls per frame.
+- **8C/16T `dstorage` worker cap & `prep breakdown` telemetry:**
+  - Capped primary `NORMAL`-priority DirectStorage workers to `5` (plus up to `2` `BELOW_NORMAL` burst workers) on `<=16T` non-hybrid CPUs so fast-driving I/O decompression never starves `Host::submit`, thin translators, or recording threads.
+  - Added per-stage `prep breakdown (ms/frame)` logging (`early_send`, `ask_once`, `run_def`, `flush_snap`, `tex_send`, `small_heap`, `card_before`) alongside the 5s FPS summary.
+
 ## RadeonVI 0.8.3
 
 - **Fixed `prep_ms` spike & `outside_steps` backlog during fast city driving (`remake_drain_paced`):**

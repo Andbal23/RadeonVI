@@ -708,11 +708,16 @@ mod sampler {
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
             let each = crate::dlssfg::generated_each();
-            let xess = crate::xefg::status().map(|(_, shown_each)| shown_each);
+            let swapchain_fg = crate::xefg::status()
+                .map(|(_, shown_each)| shown_each)
+                .or_else(|| {
+                    let s = crate::fsrfg_sc::shown_per_frame();
+                    (crate::fsrfg_sc::live() && s > 1).then_some(s)
+                });
             let shown = match (self.presents.front(), self.presents.back()) {
-                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || xess.is_some()) && t1 > t0 => {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if (each > 0 || swapchain_fg.is_some()) && t1 > t0 => {
                     let rate = (c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64();
-                    Some(match xess {
+                    Some(match swapchain_fg {
                         Some(shown_each) => rate * f64::from(shown_each),
                         None => rate,
                     })
