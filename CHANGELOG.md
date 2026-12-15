@@ -1,5 +1,11 @@
 # Changelog
 
+## RadeonVI 0.8.7 (Experimental)
+
+- The Linux launcher combines eligible adjacent command lists on tier 1 RDNA2 by default. This adapts freaky-larp 31b1f123 and raises the worker handoff threshold from 384 to 768 words. Set `LARP_COALESCE_THIN_LISTS=0` to restore separate lists.
+- Two alternating pairs on RX 6800 XT and Ryzen 7 5700X at 3440×1440 HDR, FSR Performance, FG 2× and RT averaged 27.95 → 29.22 base FPS. The 99th percentile frame time fell from 54.37 to 52.03 ms. The 95th percentile of successive frame time differences rose from 17.62 to 18.24 ms. These runs used a stationary and rotating camera. City driving and visual parity remain unverified.
+- Optional `LARP_SENDPREP_CACHE_WEIGHT=1` reduces submission thread work but showed no consistent FPS gain. Optional `LARP_FENCE_TRACE=1` records timing data for `scripts/fence-trace.py`. Both default to off.
+
 ## RadeonVI 0.8.6
 
 - **Fewer list translators under Wine on 12 threads and up (a third of the logical processors: 4 on 12, 5 on 16; was half, 6 and 8):**

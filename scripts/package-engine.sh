@@ -150,7 +150,7 @@ for f in scripts/run-linux.sh scripts/auto-bench.py scripts/verify-log.sh; do
     install -m 755 "$f" "$stage/$f"
 done
 [[ -f scripts/get-runtimes-linux.sh ]] && install -m 755 scripts/get-runtimes-linux.sh "$stage/scripts/get-runtimes-linux.sh"
-install -m 644 scripts/portwatch_log.py scripts/fsr4-provision.py "$stage/scripts/"
+install -m 644 scripts/portwatch_log.py scripts/fsr4-provision.py scripts/fence-trace.py scripts/present_stats.py "$stage/scripts/"
 install -d "$stage/scripts/lib"
 install -m 644 scripts/lib/hwdetect.sh scripts/lib/fsr4.sh scripts/lib/resolutions.txt "$stage/scripts/lib/"
 install -D -m 644 docs/ultrawide-amd.md "$stage/docs/ultrawide-amd.md"
