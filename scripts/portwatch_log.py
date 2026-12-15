@@ -72,6 +72,7 @@ CRITICAL_RE = re.compile(CRITICAL_PATTERN, re.IGNORECASE)
 # FG inputs seen). The startup summary line "frame generation off at the
 # start" does not match.
 FG_ACTIVE_RE = re.compile(
+    r"FSR swapchain: active \([1-9]\d*x via FfxFrameInterpolationSwapChain\)|"
     r"FSR frame generation: context made|frame generation: on, [1-9]|frame generation: the first frame with inputs"
 )
 

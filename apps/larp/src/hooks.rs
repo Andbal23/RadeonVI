@@ -338,6 +338,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return fallback();
         }
         if fence_reached(observed, expected) {
+            larp_gpu::fence_trace::waited(addr, expected, blocked_at);
             note_blocked(blocked_at);
             #[cfg(feature = "diagnostics")]
             finish_wait();

@@ -1023,3 +1023,97 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
         None => Cow::Owned(format!("{stage} {hash}")),
     }
 }
+
+/// Reusable timestamp pair for one graphics submission. Both lists are
+/// submitted inside the existing batch. Only the relay recycles them, after
+/// the batch fence has completed, so they never need an allocator reset.
+pub(crate) struct Probe {
+    lists: [ID3D12CommandList; 2],
+    _allocator: ID3D12CommandAllocator,
+    stamps: Stamps,
+    clock: (u64, u64),
+    cpu: u64,
+    sent: u64,
+}
+
+// SAFETY: the mapped pointer belongs to the owned readback. A probe moves
+// exclusively from the submitter to the relay, then back to the pool.
+unsafe impl Send for Probe {}
+
+use windows::Win32::Graphics::Direct3D12::{
+    D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12CommandList,
+};
+static POOL: Mutex<Vec<Box<Probe>>> = Mutex::new(Vec::new());
+
+impl Probe {
+    fn new(host: &crate::host::Host) -> Option<Box<Self>> {
+        let stamps = stamps(2)?;
+        let ty = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        // SAFETY: two closed direct lists on one allocator kept alive with
+        // their heap and readback. Each query is resolved on its own list.
+        unsafe {
+            let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(ty).ok()?;
+            let make = |i: u32| -> Option<ID3D12CommandList> {
+                let list: ID3D12GraphicsCommandList = host
+                    .device
+                    .CreateCommandList(0, ty, &allocator, None)
+                    .ok()?;
+                list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, i);
+                list.ResolveQueryData(
+                    &stamps.heap,
+                    D3D12_QUERY_TYPE_TIMESTAMP,
+                    i,
+                    1,
+                    &stamps.back,
+                    8 * u64::from(i),
+                );
+                list.Close().ok()?;
+                list.cast().ok()
+            };
+            Some(Box::new(Self {
+                lists: [make(0)?, make(1)?],
+                _allocator: allocator,
+                stamps,
+                clock: (0, 0),
+                cpu: 0,
+                sent: 0,
+            }))
+        }
+    }
+
+    pub(crate) fn wrap(
+        host: &crate::host::Host,
+        queue: usize,
+        lists: &mut Vec<Option<ID3D12CommandList>>,
+        ends: &mut [usize],
+    ) -> Option<Box<Self>> {
+        if !crate::fence_trace::enabled() || queue != crate::queues::GRAPHICS || lists.is_empty() {
+            return None;
+        }
+        let cached = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        let mut probe = cached.or_else(|| Self::new(host))?;
+        let before = crate::fence_trace::us(std::time::Instant::now());
+        probe.clock = host.queue_clock(queue)?;
+        probe.sent = crate::fence_trace::us(std::time::Instant::now());
+        probe.cpu = before + (probe.sent - before) / 2;
+        lists.insert(0, Some(probe.lists[0].clone()));
+        lists.push(Some(probe.lists[1].clone()));
+        for end in ends {
+            if *end != 0 {
+                *end += 1;
+            }
+        }
+        Some(probe)
+    }
+
+    pub(crate) fn landed(self: Box<Self>, number: u64) {
+        let (base, hz) = self.clock;
+        // SAFETY: the relay observed the fence after both resolves.
+        let ticks = unsafe { std::slice::from_raw_parts(self.stamps.at, 2) };
+        let convert = |t: u64| self.cpu + ((t - base) as u128 * 1_000_000 / hz as u128) as u64;
+        if hz > 0 && ticks[0] >= base && ticks[1] >= ticks[0] {
+            crate::fence_trace::event([2, number, self.sent, convert(ticks[0]), convert(ticks[1])]);
+        }
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self);
+    }
+}

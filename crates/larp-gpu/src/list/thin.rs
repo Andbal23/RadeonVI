@@ -59,8 +59,31 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
 
+// Adapted from freaky-larp-group/freaky-larp 31b1f123, list/thin.rs.
+// Keep our worker handoff and COM pinning. Join only complete streams that
+// have never been handed to a worker or borrowed by an external recorder.
+fn coalesce_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        match std::env::var("LARP_COALESCE_THIN_LISTS").unwrap_or_default().trim() {
+            "1" | "on" | "true" | "yes" => 10,
+            n => n.parse::<usize>().unwrap_or(0).min(32),
+        }
+    })
+}
+
 fn chunk() -> usize {
-    CHUNK
+    if coalesce_limit() >= 2 { 768 } else { CHUNK }
+}
+
+static MERGED: AtomicU64 = AtomicU64::new(0);
+static WORKERS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn report_merged(frames: f64) {
+    if coalesce_limit() >= 2 {
+        let saved = MERGED.swap(0, Relaxed);
+        tracing::info!("thin lists merged per frame: {:.2}", saved as f64 / frames);
+    }
 }
 
 /// Translating threads with a lock of their own of each table ([`LOCKS`]);
@@ -349,12 +372,35 @@ impl Front {
         }
     }
 
+    fn whole_stream(&self) -> bool {
+        self.closed && !self.submitted && !self.words.is_empty()
+            && self.recording.as_ref().is_some_and(|r| r.handed.load(Acquire) == 0)
+    }
+
+    fn join(&mut self, next: &mut Front) {
+        debug_assert_eq!(self.words.last(), Some(&CLOSE));
+        debug_assert_eq!(next.words[0], RESET | (1 << 16));
+        self.words.pop();
+        next.words[0] = JOIN_RESET | (1 << 16);
+        self.words.append(&mut next.words);
+        self.refs.append(&mut next.refs);
+        next.recording = None;
+        next.submitted = true;
+    }
+
     fn close(&mut self) {
         if self.closed {
             return;
         }
         self.put(CLOSE, &[]);
         self.closed = true;
+        // Leave the words on the front until submission. External users
+        // already call hand_over, and leave() cleans up abandoned uploads.
+        if coalesce_limit() >= 2 && self.whole_stream()
+            && held(&READY).queue.len() < WORKERS.load(Relaxed) as usize
+        {
+            return;
+        }
         self.hand_over();
     }
 }
@@ -1358,6 +1404,7 @@ pub(super) fn priority() -> i32 {
 
 fn start() {
     let n = threads();
+    WORKERS.store(n as u64, Relaxed);
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
@@ -1425,6 +1472,7 @@ fn start() {
     }
     tracing::info!(
         threads = n,
+        coalesce_limit = coalesce_limit(),
         early_priority = early_priority(),
         largest_first = by_size,
         priority = prio_mode.label(),
@@ -1529,6 +1577,62 @@ fn promote_pending(
     (first, wake)
 }
 
+/// Keep query lifetimes, bottom-of-pipe writes and wait boundaries intact.
+fn joinable(words: &[u64]) -> bool {
+    words.first() == Some(&(RESET | (1 << 16))) && words.last() == Some(&CLOSE)
+        && !commands(words).any(|(op, _)| {
+            (Plain::BEGIN_QUERY as u64..=Plain::RESOLVE_QUERIES as u64).contains(&op)
+                || (Plain::WRITE32 as u64..=Plain::SYNC_WAIT as u64).contains(&op)
+        })
+}
+
+/// Stage one group's unhanded words at a time. Never hold two front locks.
+/// The first front retains its recording and is the sole output slot.
+/// Moving a tail also transfers all of its pinned references and uploads.
+fn coalesce(lists: &[This], limit: usize) {
+    let mut seen = std::collections::HashSet::with_capacity(lists.len());
+    let unique = lists.iter().all(|l| seen.insert(*l));
+    let mut group = Front::default();
+    let mut count = 0;
+    for &l in lists {
+        if !is_front(l) {
+            group.hand_over();
+            count = 0;
+            continue;
+        }
+        let mut front = locked_front(l);
+        front.close();
+        if !unique || !front.whole_stream() || !joinable(&front.words) {
+            front.hand_over();
+            drop(front);
+            group.hand_over();
+            count = 0;
+            continue;
+        }
+        let recording = front.recording.as_ref().unwrap().clone();
+        if count > 0 && count < limit
+            && group.recording.as_ref().unwrap().kind == recording.kind
+        {
+            group.join(&mut front);
+            count += 1;
+            MERGED.fetch_add(1, Relaxed);
+        } else {
+            let words = std::mem::take(&mut front.words);
+            let refs = std::mem::take(&mut front.refs);
+            front.submitted = true;
+            drop(front);
+            group.hand_over();
+            group.recording = Some(recording);
+            group.words = words;
+            group.refs = refs;
+            group.closed = true;
+            group.submitted = true;
+            count = 1;
+        }
+    }
+    group.hand_over();
+}
+
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 ///
@@ -1564,6 +1668,9 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
                 r.required.store(true, Release);
             }
         }
+    }
+    if coalesce_limit() >= 2 {
+        coalesce(lists, coalesce_limit());
     }
     for &l in lists {
         if !is_front(l) {
@@ -1934,6 +2041,7 @@ const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
 const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
+const JOIN_RESET: u64 = after(19);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
 
@@ -2565,6 +2673,14 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
                 }
                 let depth = if w[2] != 0 { place(count) } else { 0 };
                 super::with_back_state(back_mut(), |host, s| s.set_targets(host, &handles[..count], depth));
+            }
+            JOIN_RESET => {
+                super::with_back_state(back_mut(), |host, state| {
+                    host.flush_pending_barriers();
+                    // SAFETY: this translator owns the open host command list.
+                    unsafe { host.list.ClearState(None) };
+                    state.reset_for_coalesce(w[0] as This);
+                });
             }
             RESET => {
                 // (Only whether there is an allocator is looked at.)
@@ -3316,6 +3432,33 @@ mod table_tests {
 #[cfg(test)]
 mod chunk_tests {
     use super::*;
+
+    #[test]
+    fn coalesce_keeps_one_reset_one_close_and_ordered_pipeline_changes() {
+        let mut head = Front::default();
+        head.words = vec![RESET | (1 << 16), 42, CLOSE];
+        for pipeline in [43, 44] {
+            let mut tail = Front::default();
+            tail.words = vec![RESET | (1 << 16), pipeline, CLOSE];
+            assert!(joinable(&tail.words));
+            head.join(&mut tail);
+            assert!(tail.words.is_empty() && tail.submitted);
+        }
+        let ops: Vec<_> = commands(&head.words).map(|(op, args)| (op, args.first().copied())).collect();
+        assert_eq!(ops, [
+            (RESET, Some(42)), (JOIN_RESET, Some(43)), (JOIN_RESET, Some(44)), (CLOSE, None),
+        ]);
+    }
+
+    #[test]
+    fn coalesce_stops_at_queries_syncs_and_partial_recordings() {
+        for op in [Plain::BEGIN_QUERY, Plain::RESOLVE_QUERIES, Plain::WRITE32,
+                   Plain::WAIT_VALUE64, Plain::SYNC_WAIT] {
+            assert!(!joinable(&[RESET | (1 << 16), 0, op as u64, CLOSE]));
+        }
+        assert!(!joinable(&[CLOSE]));
+        assert!(!joinable(&[RESET | (1 << 16), 0]));
+    }
 
     #[test]
     fn appending_during_translation_preserves_order_and_word_addresses() {

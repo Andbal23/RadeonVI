@@ -84,6 +84,7 @@ mod draw;
 mod drivercache;
 pub mod dxgi;
 pub mod fence;
+pub mod fence_trace;
 pub mod frame;
 pub mod hdr;
 mod finals;

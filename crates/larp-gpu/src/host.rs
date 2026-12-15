@@ -4837,6 +4837,7 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    closed_weight: Option<(usize, u64)>,
     /// Sorted union of this recording's Step::GpuWrite ranges. Promoted
     /// bindings can check these without scanning every refresh and fill.
     gpu_writes: Vec<(usize, usize)>,
@@ -4963,6 +4964,7 @@ impl Deferred {
     fn clear(&mut self) {
         let Deferred {
             copies,
+            closed_weight,
             gpu_writes,
             uploads,
             upload_bytes,
@@ -4992,6 +4994,7 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
+        *closed_weight = None;
         gpu_writes.reuse();
         uploads.reuse();
         *upload_bytes = 0;
@@ -5493,6 +5496,7 @@ struct Sent {
     layers: Vec<crate::cardzones::Layer>,
     /// How its lists were sent (`crate::cardzones::sent_at`).
     sent_at: crate::cardzones::Sending,
+    probe: Option<Box<crate::cardzones::Probe>>,
 }
 
 /// A submission on the card that has not been waited for ([`late`]): its
@@ -5516,6 +5520,7 @@ struct Flight {
     layers: Vec<crate::cardzones::Layer>,
     /// As [`Sent`]'s.
     sent_at: crate::cardzones::Sending,
+    probe: Option<Box<crate::cardzones::Probe>>,
 }
 
 impl Flight {
@@ -9067,7 +9072,11 @@ impl Host {
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
+        let mip_start = crate::fence_trace::enabled().then(std::time::Instant::now);
         self.mips_send(number, coalesce.as_deref_mut());
+        if let Some(start) = mip_start {
+            crate::fence_trace::event([4, number, start.elapsed().as_micros() as u64, 0, 0]);
+        }
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, coalesce);
         } else {
@@ -10830,6 +10839,9 @@ impl Host {
             match item {
                 Late::Run(mut flight) => {
                     last = flight.number;
+                    if let Some(probe) = flight.probe.take() {
+                        probe.landed(last);
+                    }
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
@@ -10842,7 +10854,19 @@ impl Host {
                     landed.push((flight.lists, flight.order));
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
-                Late::Signal(fence, value) => crate::fence::set(fence.as_this(), value),
+                Late::Signal(fence, value) => {
+                    if crate::fence_trace::enabled() {
+                        let addr = crate::fence::gpu_address(fence.as_this());
+                        crate::fence_trace::event([
+                            3,
+                            addr,
+                            value,
+                            last,
+                            crate::fence_trace::us(std::time::Instant::now()),
+                        ]);
+                    }
+                    crate::fence::set(fence.as_this(), value);
+                }
             }
         }
         if last > 0 {
@@ -11498,6 +11522,7 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                probe: sent.probe,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
             *flying >= flight_limit()
@@ -11592,6 +11617,7 @@ impl Host {
                 touch: sent.touch,
                 layers: sent.layers,
                 sent_at: sent.sent_at,
+                probe: sent.probe,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
         }
@@ -12055,7 +12081,17 @@ impl Host {
         // a newly created tiled alias-pool member.
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        let texture_start = crate::fence_trace::enabled().then(std::time::Instant::now);
         self.texture_send(this_submission, prelude_sends.as_mut());
+        if let Some(start) = texture_start {
+            crate::fence_trace::event([
+                5,
+                this_submission,
+                start.elapsed().as_micros() as u64,
+                (start - pb_t4).as_micros() as u64,
+                0,
+            ]);
+        }
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -12193,6 +12229,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let mut probe = None;
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -12218,6 +12255,7 @@ impl Host {
                 // Skipping this wait on `own` lets a 0.05 ms Present finish and
                 // reset/free copy-queue allocators & buffers mid-DMA (0x887A0006).
                 self.behind_copies(queue);
+                probe = crate::cardzones::Probe::wrap(self, queue, &mut lists, &mut ends);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             cut_executed.fire();
@@ -12292,6 +12330,7 @@ impl Host {
                 touch,
                 layers: crate::cardzones::layers_sent(runs.len(), queue),
                 sent_at: crate::cardzones::sent_at(),
+                probe,
             };
             sendprep::sent(&sent, runs.len());
             working(was_working);
@@ -12955,6 +12994,10 @@ impl HostList {
         self.deferred().at_close.run(true);
         // After everything else the list records.
         self.own_back();
+        if sendprep::cache_weights() {
+            let mut d = self.deferred();
+            d.closed_weight = Some(sendprep::close_weight(&d.copies));
+        }
     }
 
     fn close_native(&self) {
@@ -16166,6 +16209,16 @@ impl Meter {
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         crate::framewaits::report_calls(frames);
+        if crate::fence_trace::enabled() {
+            crate::fence_trace::event([
+                6,
+                self.frames as u64,
+                drawn - self.drawn,
+                crate::fence_trace::us(now),
+                0,
+            ]);
+            crate::fence_trace::report();
+        }
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
@@ -16357,6 +16410,7 @@ impl Meter {
             self.logged = std::time::Instant::now();
             self.intervals_line();
             let report_frames = std::mem::take(&mut self.report_frames) as f64;
+            crate::list::report_merged(report_frames);
             crate::submitahead::line(report_frames);
             crate::reflex::line();
             #[cfg(feature = "diagnostics")]

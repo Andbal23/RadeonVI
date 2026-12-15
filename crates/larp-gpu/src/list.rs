@@ -3299,3 +3299,5 @@ mod count_tests {
         assert_eq!(take_counts(), (7, 2));
     }
 }
+
+pub(crate) use thin::report_merged;

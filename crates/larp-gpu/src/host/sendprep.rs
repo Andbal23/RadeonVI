@@ -416,28 +416,63 @@ struct Plan {
     summaries: Vec<Summary>,
 }
 
-fn quick_weight_hosts<'a>(hosts: impl Iterator<Item = &'a super::HostList>, threshold: u64) -> u64 {
+static WEIGH_NS: AtomicU64 = AtomicU64::new(0);
+static CACHED_LISTS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn cache_weights() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_SENDPREP_CACHE_WEIGHT").as_deref() == Ok("1")
+            && fixed_min_weight().is_none()
+    })
+}
+
+fn step_weight(step: &super::Step) -> u64 {
     use super::{Step, StepFrom};
+    match step {
+        &Step::Copy(_, _, len, _) => 1 + (len >> 16) as u64,
+        &Step::Fill(_, _, len, StepFrom::FillTable | StepFrom::FillUpload) => (len >> 12) as u64,
+        &Step::Fill(_, _, len, _) => 1 + (len >> 16) as u64,
+        Step::Exact(_, _, len, _) => (*len >> 16) as u64,
+        Step::HostRead(..) | Step::Refresh(..) | Step::GpuWrite(..) | Step::Run(_) | Step::Host(_) => 1,
+    }
+}
+
+pub(super) fn close_weight(steps: &[super::Step]) -> (usize, u64) {
+    (steps.len(), steps.iter().map(step_weight).sum())
+}
+
+fn quick_weight_hosts<'a>(hosts: impl Iterator<Item = &'a super::HostList>, threshold: u64) -> u64 {
+    let start = Instant::now();
     let mut total = 0u64;
-    for h in hosts {
+    let mut hits = 0;
+    'lists: for h in hosts {
         let d = h.deferred();
         total += 1;
         if total >= threshold {
-            return total;
+            break;
+        }
+        // Steps are append-only until Deferred::clear. Fall back for open
+        // lists or additions after close. Preserve fixed-threshold cutoffs.
+        if threshold == u64::MAX
+            && let Some((count, weight)) = d.closed_weight
+            && count == d.copies.len()
+        {
+            total += weight;
+            hits += 1;
+            continue;
         }
         for step in &d.copies {
-            total += match step {
-                &Step::Copy(_, _, len, _) => 1 + (len >> 16) as u64,
-                &Step::Fill(_, _, len, StepFrom::FillTable | StepFrom::FillUpload) => (len >> 12) as u64,
-                &Step::Fill(_, _, len, _) => 1 + (len >> 16) as u64,
-                Step::Exact(_, _, len, _) => (*len >> 16) as u64,
-                Step::HostRead(..) | Step::Refresh(..) | Step::GpuWrite(..) | Step::Run(_) | Step::Host(_) => 1,
-            };
+            total += step_weight(step);
             if total >= threshold {
-                return total;
+                break 'lists;
             }
         }
     }
+    if hits != 0 {
+        CACHED_LISTS.fetch_add(hits, Relaxed);
+    }
+    WEIGH_NS.fetch_add(start.elapsed().as_nanos() as u64, Relaxed);
     total
 }
 
@@ -972,6 +1007,12 @@ fn line_due() {
         *shown = (total, frame, now.max(1));
         (d, frame.saturating_sub(since).max(1) as f64, secs)
     };
+    tracing::info!(
+        "sendprep weight: cached={} hits/frame={:.1} submit_us/frame={:.2}",
+        cache_weights(),
+        CACHED_LISTS.swap(0, Relaxed) as f64 / frames,
+        WEIGH_NS.swap(0, Relaxed) as f64 / frames / 1000.0,
+    );
     say(&d, frames, &format!("last {secs:.0} s"));
 }
 
@@ -1030,6 +1071,26 @@ fn say(d: &[u64; N], frames: f64, when: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_weight_matches_step_units_and_is_cleared_on_reuse() {
+        use crate::host::{Deferred, Step, StepFrom};
+        let mut d = Deferred::default();
+        d.copies.extend([
+            Step::Copy(0, 0, 65536, StepFrom::CopyRegion),
+            Step::Fill(0, 0, 4095, StepFrom::FillTable),
+            Step::Fill(0, 0, 4096, StepFrom::FillUpload),
+            Step::Fill(0, 0, 256, StepFrom::FillRoot),
+            Step::Host(Box::new(|| {})),
+        ]);
+        d.closed_weight = Some(close_weight(&d.copies));
+        assert_eq!(d.closed_weight, Some((5, 5)));
+        d.copies.push(Step::Run(Box::new(|| {})));
+        assert_ne!(d.closed_weight.unwrap().0, d.copies.len());
+        d.clear();
+        assert_eq!(d.closed_weight, None);
+        assert_eq!(close_weight(&d.copies), (0, 0));
+    }
 
     #[test]
     fn the_threshold_follows_the_frames_heaviest_call_and_has_a_floor() {

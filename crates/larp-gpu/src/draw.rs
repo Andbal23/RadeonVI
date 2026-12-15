@@ -4179,6 +4179,53 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// A new logical list on the same host recording. Reset bindings and
+    /// replay caches, keeping descriptors, live ranges and COM holds until
+    /// the entire shared list retires (freaky-larp 31b1f123, draw.rs).
+    pub(crate) fn reset_for_coalesce(&mut self, pipeline: This) {
+        use crate::host::Reuse;
+        self.pipeline = pipeline as usize;
+        self.heaps = [0; 2];
+        self.graphics.reuse();
+        self.compute.reuse();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.reuse();
+        self.depth = 0;
+        self.targets_key = 0;
+        self.depth_state = 0;
+        self.targets_noted = None;
+        self.topology = 0;
+        self.topology_set = false;
+        self.host_topology = None;
+        self.pending_replay = true;
+        self.dirty_targets = false;
+        self.target_handles.reuse();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.target_views.reuse();
+        self.depth_view = None;
+        self.viewports.reuse();
+        self.scissors.reuse();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.quad_mask = None;
+        self.quad_classed = None;
+        self.quad_bits = 0;
+        #[cfg(feature = "diagnostics")]
+        { self.quad_unused = false; }
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.heap_tables = [(0, 0); 2];
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::forget);
+        self.input_vertex = None;
+        self.input_index = None;
+        self.last_sig = (0, 0, None);
+        self.promoted_stage_cache.invalidate();
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
