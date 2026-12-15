@@ -118,6 +118,10 @@ pub fn prepare() -> Result<String, String> {
         .clone()
 }
 
+fn sanitize_pre_exposure(raw: f32) -> f32 {
+    if raw.is_finite() && raw > 0.0 { raw } else { 1.0 }
+}
+
 /// FSR can answer: [`prepare`] found the runtime and an upscaler.
 pub fn ready() -> bool {
     PREPARED.get().is_some_and(Result::is_ok)
@@ -464,6 +468,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
             }
             d.sharpen = u8::from(sharpness > 0.0);
             d.sharpness = sharpness;
+            d.pre_exposure = sanitize_pre_exposure(d.pre_exposure);
             crate::cardzones::own(list, "layer: FSR upscale");
             let mut context = runtime.context.lock().unwrap_or_else(|e| e.into_inner());
             result = Some(context.record(title.reset != 0, |handle, reset| {
@@ -553,7 +558,16 @@ pub(crate) fn report(frames: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_sharpness_override;
+    use super::{parse_sharpness_override, sanitize_pre_exposure};
+
+    #[test]
+    fn pre_exposure_sanitizes_non_positive_and_non_finite() {
+        assert_eq!(sanitize_pre_exposure(1.5), 1.5);
+        assert_eq!(sanitize_pre_exposure(0.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(-2.0), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::NAN), 1.0);
+        assert_eq!(sanitize_pre_exposure(f32::INFINITY), 1.0);
+    }
 
     #[test]
     fn sharpness_override_parses_values_and_clamps() {

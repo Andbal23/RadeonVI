@@ -9065,6 +9065,8 @@ impl Host {
         self.mips_send(number, coalesce.as_deref_mut());
         if let Some(drained) = crate::texevents::take() {
             self.texture_drain(number, drained, coalesce);
+        } else {
+            Self::remake_drain_paced(Vec::new());
         }
         let due = crate::texevents::due();
         if !due.is_empty() {
@@ -9089,6 +9091,53 @@ impl Host {
                     || "by the end of a linger".to_string(),
                 );
                 crate::texevents::nulled();
+            }
+        }
+    }
+
+    /// `LARP_MIRROR_BUDGET_US`: per-submission time budget (microseconds) for
+    /// `texture_drain` descriptor remake bursts on Wine/Linux so camera-pan
+    /// texture-streaming bursts never cause single-frame submit-thread hitches
+    /// (adapted from freaky-larp 7a14f511). Unfinished handles stay queued for
+    /// the next submission (any slot drawn before then is still mirrored on demand
+    /// via `By::Draw`). Defaults to `1000` (1.0 ms) on Wine and `0` (unlimited) on
+    /// native Windows.
+    fn mirror_budget_us() -> u64 {
+        static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            std::env::var("LARP_MIRROR_BUDGET_US")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or_else(|| if on_wine() { 1000 } else { 0 })
+        })
+    }
+
+    fn remake_drain_paced(mut handles: Vec<u64>) {
+        static PENDING: std::sync::Mutex<std::collections::VecDeque<u64>> =
+            std::sync::Mutex::new(std::collections::VecDeque::new());
+        let budget = Self::mirror_budget_us();
+        if budget == 0 {
+            for handle in handles {
+                crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+            }
+            return;
+        }
+        if handles.len() > 1 {
+            handles.sort_unstable();
+            handles.dedup();
+        }
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        pending.extend(handles);
+        if pending.is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let mut done = 0usize;
+        while let Some(handle) = pending.pop_front() {
+            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
+            done += 1;
+            if done & 15 == 0 && started.elapsed().as_micros() as u64 >= budget {
+                break;
             }
         }
     }
@@ -9184,9 +9233,7 @@ impl Host {
         retire_unique_upload_buffers(
             drained.uploads.into_iter().filter_map(|upload| upload.buffer()),
         );
-        for handle in drained.mirrors {
-            crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
-        }
+        Self::remake_drain_paced(drained.mirrors);
         // (`LARP_FILLED_LEVELS`) Slots whose texture's first level with bytes changed.
         for handle in drained.remakes {
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
@@ -15696,7 +15743,25 @@ const BUFFERS: u32 = 2;
 
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {
-        crate::streamline::buffers()
+        return crate::streamline::buffers();
+    }
+    if let Some(n) = std::env::var("LARP_SWAPCHAIN_BUFFERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|&n| (2..=4).contains(&n))
+    {
+        return n;
+    }
+    // Frame generation (FSR / XeSS / DLSS) presents an interpolated frame plus
+    // the real frame each game tick; with only 2 backbuffers, `Present()`
+    // can stall waiting for a free backbuffer (freaky-larp ffd25577).
+    let fg_env = std::env::var("LARP_FRAME_GENERATION")
+        .is_ok_and(|v| {
+            let v = v.trim();
+            !v.is_empty() && !v.eq_ignore_ascii_case("off") && v != "0" && !v.eq_ignore_ascii_case("false")
+        });
+    if crate::dlssfg::generated_each() > 0 || fg_env {
+        3
     } else {
         BUFFERS
     }
