@@ -3370,7 +3370,12 @@ mod copy_source_layout_tests {
                 flags: 0,
             });
             assert_eq!(t.layout, [compute_u32, compute_u32]);
-            assert_eq!(t.sync, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
+            let expected_sync = if valid_access & (ACCESS_COPY_SOURCE | ACCESS_COPY_DEST) != 0 {
+                SYNC_COMPUTE_SHADING | SYNC_COPY
+            } else {
+                SYNC_COMPUTE_SHADING
+            };
+            assert_eq!(t.sync, [expected_sync, expected_sync]);
             assert_eq!(t.access, [valid_access, valid_access]);
         }
 

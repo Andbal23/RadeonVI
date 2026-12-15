@@ -143,7 +143,7 @@ impl<B> Staging<B> {
     fn prepare_cut(&mut self, len: u64) -> Result<u64, Want> {
         let (name, made) = (self.name, self.made);
         let want = |own| Want { len, own, name, made };
-        if len > ARENA_PIECE_MOST {
+        if len > self.arena_limit {
             return Err(want(true));
         }
         let piece = len.max(1).next_multiple_of(16);

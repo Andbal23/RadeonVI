@@ -1,5 +1,24 @@
 # Changelog
 
+## RadeonVI 0.8.0
+
+**Upgrading from v0.7.x?** Keep your existing shader cache. Promoted bindings introduce the VSH5 shader cache format, so CPU shader translations rebuild once on first launch while compatible driver PSO blobs are reused.
+
+- **Upstream VODKA v0.7.1–v0.7.5 merge (`926b76c`):**
+  - **8C/16T CPU & frame-pacing overhaul:** Dynamic LPT render-phase scheduling, 4-way Lighting & Phase 11 splits, `<= 16T` streaming/submission/audio guardrails (`mips`, `dstorage`, `sendprep`, Opus) eliminating `prep_ms` priority inversion and audio crackling (`3ab56a9`), lock-free `List::state`, 16-shard `LIST_COUNTERS`, `PromotedStageCache`, yielding `read_record` spin (`128/64`), lock-free `HostHeap` bitsets, `Demand` command-list translator priority + largest-first dispatch (`WORKER_QUANTUM=1`), 2× faster BCPack (`fast-bcpack 0.2.0`), 16-shard `dstorage` index, FIFO sharded `texevents`, 32-shard `xmem`, AVX2 XMA FFT, and off-lock `larp-heap-release`.
+  - **GPU & shader performance:** Direct D3D12 root-signature Promoted Bindings (`LARP_PROMOTE_BINDINGS=1`) + shared `CardConstPool` (saving Bind VRAM) + updated replacement compute shaders and `.cbvs/.srvs/.tsrvs/.tuavs` sidecars, scoped Enhanced Buffer Barriers replacing `SYNC_ALL/ACCESS_COMMON` in card copy barriers (`7e11294`), early depth recovery, paired local shadow shaders, and coalesced texture transition runs (`LARP_TRANSITION_RUNS`, `LARP_COALESCE_LIST_BARRIERS`).
+  - **Graphics & Radeon fixes:** Falling rain particle barrier fix + opt-in `LARP_RAIN_FIX` (live F10 toggle, zero-`VirtualQuery` `MappedCache`), Radeon `R32_UINT` shadow classifier tile flags & negated-branch sunlight folding, water reflection history/nighttime fringe fixes, 3D cloud/fog depth layout fix, 32-lane particle blinking fix, and RT generation lifetime/UAV barrier fixes.
+  - **RadeonVI Linux+AMD advantages preserved:** Keeps our battle-tested `v0.7.7`/`v0.7.8` 64-bucket lock-free `heapfeed` + condvar waiter wakeup (`LARP_HEAP_DIRECT=1` on ReBAR), keeps RDNA 2 car-glass prepass enabled on Linux Wine/Mesa RADV (preventing dark/flickering windows caused by the Windows `amdxc64` workaround), preserves `LARP_STREAM_THIN`, FSR 4, XeLL, Wayland HDR10, Ultrawide, and packages `.cbvs/.srvs/.tsrvs/.tuavs` sidecars in `scripts/package-engine.sh`.
+- **`freaky-larp 3.0.x` frame-pacing & AMD stability ports:**
+  - **Triple-buffered swapchain with Frame Generation (`ffd25577`):** Automatically uses 3 swapchain backbuffers whenever Frame Generation is active (overridable via `LARP_SWAPCHAIN_BUFFERS`), reducing `Present()` stalls and frame-to-frame jitter.
+  - **Paced `texture_drain` descriptor remakes on Wine (`LARP_MIRROR_BUDGET_US=1000`, `7a14f511`):** Caps per-submission drain descriptor remake bursts to 1.0 ms on Wine/Linux (unfinished handles drain on subsequent submissions; drawn slots still mirror on demand via `By::Draw`).
+  - **FSR `pre_exposure` sanitization (`9f0daa84`):** Clamps non-positive / non-finite `pre_exposure` to `1.0` in `fsr::dispatch()`, preventing blown-out white screens on AMD RDNA 2/3.
+- **`VGLALALA/vodka-rdna` RADV & ultrawide ports:**
+  - **RADV Wave64 window-glass banding fix (`#141` / `larpcity/larp#2257`):** Masks Wave32 pixel shader `v_mbcnt` lane indices to `0..31` on 64-lane AMD/RADV host waves, eliminating horizontal venetian-blind stripes on shop/building windows (`b37565055f2f7d3b`).
+  - **Ultrawide / non-16:9 phone camera photo fix (`#118`):** Aligns `LinearLayout` `RowPitch` for padded D3D12 readback `ItemBlock` captures so in-game phone photos are no longer skewed or striped on 21:9 (`3440x1440`) / 16:10 screens.
+
+1,122 `larp-gpu` tests passed under Wine (`0` regressions; 2 upstream NVIDIA/Windows-only tests skipped under Wine: `dlss::nr::tests::the_passes_compile` and `framewarp` 74-col status width), plus `larp-shader`, `larp-hle`, `larp-game`, `larp-formats`, `larp-ultrawide`, and `larp-core`.
+
 ## RadeonVI 0.7.8 (experimental)
 
 - **Flatter frame pacing with the fed heap written in place (`LARP_HEAP_DIRECT=1`), no change in what is drawn:**
