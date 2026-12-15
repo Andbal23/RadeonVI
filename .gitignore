@@ -43,3 +43,9 @@ linux.env
 
 /local/
 __pycache__/
+
+# Private developer captures include game-derived data.
+*.vkr
+*.vkt
+*.vkt.*.partial
+/replay-output/

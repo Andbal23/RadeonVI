@@ -102,7 +102,7 @@ if ! grep -a -q -F "$short" "$exe"; then
 fi
 
 # Replacement shaders: the strict name pattern, minus RETIRED_ALL entries.
-name_re='^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface)$'
+name_re='^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\.(dxil|views|interface|cbvs|srvs|tsrvs|tuavs)$'
 retired="$(sed -n '/^const RETIRED_ALL: &\[&str\] = &\[/,/^\];/p' crates/larp-gpu/src/shader_replace.rs 2>/dev/null \
     | sed 's,//.*$,,' | grep -o '"[0-9a-f]\{16\}\.[a-z]*"' | tr -d '"' || true)"
 newest_include=0
