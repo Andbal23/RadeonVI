@@ -736,7 +736,6 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let Some((host, earlier, gate, uploads, state)) = take_recording(this) else {
             continue;
         };
-        let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let pieces = earlier
             .into_iter()
             .map(|part| {

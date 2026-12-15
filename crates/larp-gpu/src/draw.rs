@@ -713,10 +713,6 @@ pub(crate) struct State {
     /// Cached zero-GS `TOPO(19)` expanded indirect argument buffer for the
     /// current `(host_list_id, host_list_indirect_epoch, kind, stride, max, arguments, count)`.
     rect_indirect_cache: Option<RectIndirectCache>,
-    /// 1-entry MRU indirect span caches on `State`, avoiding `Arc<Shadow>`
-    /// clone/drop ping-pong on every `execute_indirect` draw.
-    last_indirect_args: Option<IndirectSpan>,
-    last_indirect_count: Option<IndirectSpan>,
     /// True once `clear()` has reset every field to its clean baseline;
     /// `reset()` skips a redundant `clear()` when already clean.
     clean: bool,
@@ -790,28 +786,6 @@ const PERSISTENT_FAST: usize = 256;
 struct CachedSig(ID3D12CommandSignature);
 // SAFETY: D3D12 command signatures are immutable free-threaded COM interfaces.
 unsafe impl Send for CachedSig {}
-
-/// 1-entry MRU span cache for `execute_indirect`, borrowing `&Shadow.buffer`
-/// directly on `(seq, frame)` + range hit with zero `Arc` refcount churn.
-struct IndirectSpan<T = crate::shadow::Shadow> {
-    seq: u64,
-    frame: u64,
-    from: u64,
-    until: u64,
-    entry_end: u64,
-    shadow: std::sync::Arc<T>,
-}
-
-impl<T> IndirectSpan<T> {
-    #[inline]
-    fn matches(&self, seq: u64, frame: u64, address: u64, end: u64) -> bool {
-        self.seq == seq
-            && self.frame == frame
-            && self.from <= address
-            && address < self.until
-            && end <= self.entry_end
-    }
-}
 
 /// Cached zero-GS expanded indirect argument record on the current host list.
 struct RectIndirectCache {
@@ -946,25 +920,21 @@ impl Memo {
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
         let _ = asker;
-        let Some(end) = address.checked_add(len.max(1)) else {
-            return Ok(None);
-        };
         // Bytes of the fed heap: its one copy, which every title buffer in
         // the heap answers with and no change replaces
         // (`crate::descriptor::host::fed_bytes`): no lookup, nothing kept.
         if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-            let seq = crate::descriptor::stage::seq();
-            let frame = crate::frame::current();
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_FED, 1);
+                let stamp = crate::descriptor::stage::seq();
                 let fresh = crate::shadow::find(address, len);
                 resolved_check::compare(
                     asker.words(),
                     "the fed heap",
                     address,
                     len,
-                    seq,
+                    stamp,
                     None,
                     Some((fed, address, len)),
                     fresh.as_ref().map(|f| (f, address, len)),
@@ -999,7 +969,6 @@ impl Memo {
                 self.range_bounds.swap(0, idx);
                 self.range_shadows.swap(0, idx);
             }
-            let bounds = self.range_bounds[0];
             let shadow = self.range_shadows[0].as_ref().unwrap();
             #[cfg(feature = "diagnostics")]
             {
@@ -1996,8 +1965,6 @@ impl State {
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
         self.memo.clear();
-        self.last_indirect_args = None;
-        self.last_indirect_count = None;
         self.input_vertex = None;
         self.input_index = None;
         self.input_copies.clear();
@@ -4288,8 +4255,6 @@ impl State {
             input_index,
             input_copies,
             rect_indirect_cache,
-            last_indirect_args,
-            last_indirect_count,
             clean,
             fed_held,
             kept_list,
@@ -4391,8 +4356,6 @@ impl State {
         *input_index = None;
         input_copies.clear();
         *rect_indirect_cache = None;
-        *last_indirect_args = None;
-        *last_indirect_count = None;
         *fed_held = (0, 0);
         *kept_list = 0;
         kept_ptrs.clear();
@@ -10932,11 +10895,9 @@ impl State {
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
         let (clamped, at, exec_kind, exec_stride) = {
-            let args = &self.last_indirect_args.as_ref().unwrap().shadow;
-            let counter = count.map(|at| (&self.last_indirect_count.as_ref().unwrap().shadow, at));
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
-            if let Some((s, at)) = counter {
-                s.refresh(list, at, 4, Ask::sized(Who::Indirect, 4));
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4, Ask::sized(Who::Indirect, 4));
             }
             let mut ran_compute = false;
             let resolved = if expand_rects {
@@ -10954,7 +10915,7 @@ impl State {
                 if let Some(c) = cached {
                     Some((Some(c.buffer.clone()), c.offset, DRAW, c.dst_stride))
                 } else {
-                    let count_arg = counter.map(|(s, at)| (&s.buffer, s.offset(at)));
+                    let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                     match crate::indirect::expand_rect_draw(
                         list,
                         (&args.buffer, offset),
@@ -10995,7 +10956,7 @@ impl State {
             {
                 // Bound RT lighting records before ExecuteIndirect. Rebind the
                 // original compute root and pipeline after the clamp pass.
-                let count_arg = counter.map(|(s, at)| (&s.buffer, s.offset(at)));
+                let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
                 ran_compute = true;
                 crate::indirect::bound_guarded(list, (&args.buffer, offset), stride, max, count_arg)
                     .map(|(b, o)| {
@@ -11029,6 +10990,7 @@ impl State {
             }
             (clamped, at, exec_kind, exec_stride)
         };
+        let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         if !matches!(exec_kind, DRAW | INDEXED | DISPATCH | MESH) {
             setup_failed("no host signature");
             return false;
@@ -11077,8 +11039,6 @@ impl State {
         });
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("indirect"));
-        let args = &self.last_indirect_args.as_ref().unwrap().shadow;
-        let bounded = clamped.as_ref().unwrap_or(&args.buffer);
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,
@@ -11114,18 +11074,14 @@ impl State {
             }
             self.sent.forget(true, param);
         } else {
-            let counter_ref = count.map(|at| {
-                let s = &self.last_indirect_count.as_ref().unwrap().shadow;
-                (&s.buffer, s.offset(at))
-            });
             unsafe {
                 list.list.ExecuteIndirect(
                     signature,
                     max,
                     bounded,
                     at,
-                    counter_ref.as_ref().map(|(s, _)| *s),
-                    counter_ref.map_or(0, |(_, off)| off),
+                    counter.as_ref().map(|(s, _)| &s.buffer),
+                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                 )
             }
         }
@@ -13918,10 +13874,8 @@ mod promoted_stage_cache_tests {
 
 #[cfg(test)]
 mod opt_tests {
-    use std::sync::Arc;
-
     use super::{
-        Built, IndirectSpan, Lasts, Seen, SlotTable, State, Steady, bind_record, table_record, table_record_transient,
+        Built, Lasts, Seen, SlotTable, State, Steady, bind_record, table_record, table_record_transient,
     };
     use larp_shader::ResourceType;
 
@@ -14034,24 +13988,5 @@ mod opt_tests {
         slot.forget();
         assert!(!slot.used);
         assert!(slot.built.words.is_empty(), "forget with used==true must call reuse()");
-    }
-
-    #[test]
-    fn indirect_span_hits_in_range_and_invalidates_on_seq_or_frame() {
-        let span = IndirectSpan {
-            seq: 10,
-            frame: 42,
-            from: 0x1000,
-            until: 0x2000,
-            entry_end: 0x2100,
-            shadow: Arc::new(7u32),
-        };
-        assert!(span.matches(10, 42, 0x1000, 0x1010));
-        assert!(span.matches(10, 42, 0x1ff0, 0x2100));
-        assert!(!span.matches(10, 42, 0x0fff, 0x1010));
-        assert!(!span.matches(10, 42, 0x2000, 0x2010));
-        assert!(!span.matches(10, 42, 0x1ff0, 0x2101));
-        assert!(!span.matches(11, 42, 0x1000, 0x1010));
-        assert!(!span.matches(10, 43, 0x1000, 0x1010));
     }
 }

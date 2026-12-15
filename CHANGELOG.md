@@ -1,5 +1,10 @@
 # Changelog
 
+## RadeonVI 0.8.1
+
+- **Fixed `execute_indirect` crash on entering the world (`draw.rs:10935`)**: removed stale `last_indirect_args` / `last_indirect_count` merge remnants in `crates/larp-gpu/src/draw.rs` so `execute_indirect` uses the `Memo::find` handles directly instead of unwrapping an unpopulated `Option`.
+- **Hot-path cleanup**: removed redundant `stage::seq()` / `frame::current()` atomic loads on the fed-heap fast path of `Memo::find_ref` and an unused local in `list::detach_parts`.
+
 ## RadeonVI 0.8.0
 
 **Upgrading from v0.7.x?** Keep your existing shader cache. Promoted bindings introduce the VSH5 shader cache format, so CPU shader translations rebuild once on first launch while compatible driver PSO blobs are reused.
