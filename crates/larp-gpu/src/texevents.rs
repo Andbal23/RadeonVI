@@ -1332,7 +1332,13 @@ fn texture_threads(logical: usize, setting: Option<&str>) -> usize {
     setting
         .and_then(|s| s.trim().parse().ok())
         .filter(|n| (1..=8).contains(n))
-        .unwrap_or_else(|| crate::mips::pool_workers(logical))
+        .unwrap_or_else(|| {
+            // Keep 2 shards on <=12T (6C/12T) CPUs, but give >=16T (8C/16T+)
+            // CPUs 4 texture detile shards (matching v0.7.7) so fast driving
+            // bursts don't fall back to synchronous inline detiling in
+            // `texevents::take()` on `Host::submit`.
+            if logical <= 12 { 2 } else { (logical / 4).clamp(3, 4) }
+        })
 }
 
 fn shard_index(address: u64, count: usize) -> usize {
@@ -6088,7 +6094,7 @@ mod registry_tests {
     #[test]
     fn texture_reader_sizing_and_routing() {
         assert_eq!(texture_threads(12, None), 2);
-        assert_eq!(texture_threads(16, None), 2);
+        assert_eq!(texture_threads(16, None), 4);
         assert_eq!(texture_threads(24, None), 4);
         assert_eq!(texture_threads(12, Some(" 1 ")), 1);
         assert_eq!(texture_threads(12, Some("8")), 8);

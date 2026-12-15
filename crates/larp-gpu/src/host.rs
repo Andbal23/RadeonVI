@@ -9095,26 +9095,27 @@ impl Host {
         }
     }
 
-    /// `LARP_MIRROR_BUDGET_US`: per-submission time budget (microseconds) for
-    /// `texture_drain` descriptor remake bursts on Wine/Linux so camera-pan
-    /// texture-streaming bursts never cause single-frame submit-thread hitches
-    /// (adapted from freaky-larp 7a14f511). Unfinished handles stay queued for
-    /// the next submission (any slot drawn before then is still mirrored on demand
-    /// via `By::Draw`). Defaults to `1000` (1.0 ms) on Wine and `0` (unlimited) on
-    /// native Windows.
+    /// `LARP_MIRROR_BUDGET_US`: optional per-submission time budget (microseconds)
+    /// for `texture_drain` descriptor remakes. Defaults to `0` (unlimited, matching
+    /// upstream VODKA) because capping remakes per submission builds a `PENDING`
+    /// backlog during fast city driving that burns budget on every submission and
+    /// forces `larp-list-*` translator threads into `By::Draw` lock contention.
     fn mirror_budget_us() -> u64 {
         static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         *BUDGET.get_or_init(|| {
             std::env::var("LARP_MIRROR_BUDGET_US")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or_else(|| if on_wine() { 1000 } else { 0 })
+                .unwrap_or(0)
         })
     }
 
     fn remake_drain_paced(mut handles: Vec<u64>) {
-        static PENDING: std::sync::Mutex<std::collections::VecDeque<u64>> =
-            std::sync::Mutex::new(std::collections::VecDeque::new());
+        static PENDING: std::sync::LazyLock<
+            std::sync::Mutex<(std::collections::VecDeque<u64>, FastSet<u64>)>,
+        > = std::sync::LazyLock::new(|| {
+            std::sync::Mutex::new((std::collections::VecDeque::new(), FastSet::default()))
+        });
         static HAS_PENDING: AtomicBool = AtomicBool::new(false);
         let budget = Self::mirror_budget_us();
         if budget == 0 {
@@ -9130,8 +9131,13 @@ impl Host {
             handles.sort_unstable();
             handles.dedup();
         }
-        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        pending.extend(handles);
+        let mut guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let (pending, queued) = &mut *guard;
+        for handle in handles {
+            if queued.insert(handle) {
+                pending.push_back(handle);
+            }
+        }
         if pending.is_empty() {
             HAS_PENDING.store(false, Ordering::Relaxed);
             return;
@@ -9139,6 +9145,7 @@ impl Host {
         let started = std::time::Instant::now();
         let mut done = 0usize;
         while let Some(handle) = pending.pop_front() {
+            queued.remove(&handle);
             crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
             done += 1;
             if done & 15 == 0 && started.elapsed().as_micros() as u64 >= budget {

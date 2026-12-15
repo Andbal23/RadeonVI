@@ -1,5 +1,14 @@
 # Changelog
 
+## RadeonVI 0.8.3
+
+- **Fixed `prep_ms` spike & `outside_steps` backlog during fast city driving (`remake_drain_paced`):**
+  - Defaulted `LARP_MIRROR_BUDGET_US` to `0` (unlimited, matching `v0.7.7` and upstream VODKA) and added deduplication for the opt-in `PENDING` queue. Capping descriptor remakes to `1.0 ms` per submission caused `PENDING` to back up during fast driving, burning ~0.85 ms on every submission and forcing `larp-list-*` translator threads into `By::Draw` lock contention (`thin_wait_ms` hitches).
+- **Fixed `SendPrep` 3.3× over-splitting (`11 -> ~3` groups/frame) with Promoted Bindings:**
+  - Promoted Bindings emits thousands of tiny `Step::Fill` (`FillTable`/`FillUpload`, ~256 B each, ~0.2 ms total/frame) that previously added `+1` each to both `quick_weight_hosts` and `summary()`, fooling `SendPrep` into splitting ~55% of all calls into 3 groups (`~1,480` submissions/5s, `0.55 ms/f` plan check). Tiny `FillTable`/`FillUpload` steps are now weighted by 4 KiB chunks (`len >> 12`) in both `quick_weight_hosts` and `summary()` while preserving full `s.reads` dependency tracking, and `LARP_SEND_AS_PREPARED_PARTS` defaults to `2` on `<=16T` CPUs.
+- **Restored 4 texture detile worker shards on `>=16T` CPUs (`texevents`):**
+  - `texevents::texture_threads` now uses `4` shards on 8C/16T+ CPUs (matching `v0.7.7`, while keeping `2` on 6C/12T), preventing `texevents::take()` from falling back to synchronous inline detiling on `Host::submit` during fast driving.
+
 ## RadeonVI 0.8.2
 
 - **Eliminated Wine/Proton `wineserver` priority-IPC storms & translator starvation (`thin_wait_ms` hitches):**

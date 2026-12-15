@@ -79,12 +79,13 @@ fn name(m: u8) -> &'static str {
 }
 
 /// `LARP_SEND_AS_PREPARED_PARTS`: the most groups a call is split into.
-/// Defaults to 2 on <=12T CPUs (cuts extra ExecuteCommandLists overhead while
-/// still overlapping GPU work) and 3 on >12T CPUs.
+/// Defaults to 2 on <=16T CPUs (cuts extra ExecuteCommandLists/Host::submit
+/// overhead on 6C/12T and 8C/16T CPUs while still overlapping GPU work) and 3
+/// on >16T CPUs.
 fn parts() -> usize {
     static PARTS: OnceLock<usize> = OnceLock::new();
     *PARTS.get_or_init(|| {
-        let default = if crate::host::effective_frame_threads() <= 12 {
+        let default = if crate::host::effective_frame_threads() <= 16 {
             2usize
         } else {
             3usize
@@ -205,8 +206,17 @@ fn summary<'a>(
                     // A copy may move to the card when it meets a flight.
                     s.writes.push((0, dst, dst + len));
                 }
-                &Step::Fill(_, src, len, _) => {
-                    s.weight += 1 + (len >> 16) as u64;
+                &Step::Fill(_, src, len, from) => {
+                    // Promoted bindings emit thousands of tiny per-draw CBV/SRV
+                    // scratch fills (`FillTable`/`FillUpload`, ~256 B each, ~0.2 ms
+                    // total per frame). Weight tiny table/upload fills by 4 KiB
+                    // chunks so they don't fool SendPrep into over-splitting calls
+                    // into 10-12 D3D12 submissions/frame, while keeping `s.reads`
+                    // intact for exact dependency ordering.
+                    s.weight += match from {
+                        super::StepFrom::FillTable | super::StepFrom::FillUpload => (len >> 12) as u64,
+                        _ => 1 + (len >> 16) as u64,
+                    };
                     s.reads.push((0, src, src + len, K_FILL));
                 }
                 &Step::HostRead(src, len, _) => {
@@ -341,23 +351,24 @@ struct Plan {
 }
 
 fn quick_weight_hosts<'a>(hosts: impl Iterator<Item = &'a super::HostList>, threshold: u64) -> u64 {
-    use super::Step;
+    use super::{Step, StepFrom};
     let mut total = 0u64;
     for h in hosts {
         let d = h.deferred();
-        total += 1 + d.copies.len() as u64;
+        total += 1;
         if total >= threshold {
             return total;
         }
         for step in &d.copies {
-            match step {
-                &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => {
-                    total += (len >> 16) as u64;
-                    if total >= threshold {
-                        return total;
-                    }
-                }
-                _ => {}
+            total += match step {
+                &Step::Copy(_, _, len, _) => 1 + (len >> 16) as u64,
+                &Step::Fill(_, _, len, StepFrom::FillTable | StepFrom::FillUpload) => (len >> 12) as u64,
+                &Step::Fill(_, _, len, _) => 1 + (len >> 16) as u64,
+                Step::Exact(_, _, len, _) => (*len >> 16) as u64,
+                Step::HostRead(..) | Step::Refresh(..) | Step::GpuWrite(..) | Step::Run(_) | Step::Host(_) => 1,
+            };
+            if total >= threshold {
+                return total;
             }
         }
     }
