@@ -2819,7 +2819,7 @@ pub(crate) struct HostList {
     synced_twin: Mutex<TwinSyncTracker>,
     /// Title barriers can be replayed on a submission prelude when the
     /// list only records barriers and no depth-twin work or other commands.
-    barrier_batches: Mutex<Vec<crate::barriers::Batch>>,
+    barrier_batches: Mutex<BarrierBatchBuf>,
     /// Coalesced in-list enhanced barriers queued until the next GPU action
     /// or list close (`HostList::queue_barriers` / `flush_pending_barriers`).
     has_pending_barriers: std::sync::atomic::AtomicBool,
@@ -5020,6 +5020,61 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+    }
+}
+
+/// Flat reusable storage for [`HostList::barrier_batches`], avoiding per-call
+/// `Vec` allocations in `note_barriers` and frees in `HostList::clear` for the
+/// majority of command lists that also record draws and never fold barriers.
+#[derive(Default)]
+struct BarrierBatchBuf {
+    original: Vec<crate::barriers::Batch>,
+    globals: Vec<crate::barriers::Global>,
+    textures: Vec<crate::barriers::Texture>,
+    /// Cumulative `(globals_end, textures_end)` endpoints for each recorded batch.
+    spans: Vec<(usize, usize)>,
+}
+
+impl BarrierBatchBuf {
+    #[inline]
+    fn push(&mut self, globals: &[crate::barriers::Global], textures: &[crate::barriers::Texture]) {
+        if !crate::hot_paths() {
+            self.original.push(crate::barriers::Batch::new(globals, textures));
+            return;
+        }
+        self.globals.extend_from_slice(globals);
+        self.textures.extend_from_slice(textures);
+        self.spans.push((self.globals.len(), self.textures.len()));
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.original.clear();
+        self.globals.reuse();
+        self.textures.reuse();
+        self.spans.reuse();
+    }
+
+    fn to_batches(&self) -> Vec<crate::barriers::Batch> {
+        if !crate::hot_paths() {
+            return self.original.clone();
+        }
+        let mut out = Vec::with_capacity(self.spans.len());
+        let (mut g0, mut t0) = (0usize, 0usize);
+        for &(g1, t1) in &self.spans {
+            out.push(crate::barriers::Batch::new(&self.globals[g0..g1], &self.textures[t0..t1]));
+            (g0, t0) = (g1, t1);
+        }
+        out
+    }
+
+    fn take_batches(&mut self) -> Vec<crate::barriers::Batch> {
+        if !crate::hot_paths() {
+            return std::mem::take(&mut self.original);
+        }
+        let out = self.to_batches();
+        self.clear();
+        out
     }
 }
 
@@ -13290,7 +13345,7 @@ impl HostList {
             self.barrier_batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(crate::barriers::Batch::new(globals, textures));
+                .push(globals, textures);
             self.gpu_work.store(GPU_BARRIERS, Ordering::Relaxed);
         }
     }
@@ -13307,7 +13362,7 @@ impl HostList {
         if enabled && self.gpu_work.load(Ordering::Relaxed) == GPU_BARRIERS {
             self.zones.reset();
             let mut batches = self.barrier_batches.lock().unwrap_or_else(|e| e.into_inner());
-            return Some(if take { std::mem::take(&mut *batches) } else { batches.clone() });
+            return Some(if take { batches.take_batches() } else { batches.to_batches() });
         }
         None
     }
@@ -20271,5 +20326,30 @@ mod removal_report_tests {
         assert_eq!(plane_range(partial, shape), Some(partial));
         assert_eq!(plane_range(crate::barriers::WHOLE, shape), Some([0, 4, 0, 3, 0, 2]));
         assert_eq!(plane_range([3, 2, 0, 1, 0, 1], shape), None);
+    }
+
+    #[test]
+    fn barrier_batch_buf_reuses_storage_and_preserves_batch_boundaries() {
+        let mut buf = BarrierBatchBuf::default();
+        let g1 = [crate::barriers::Global { sync: [1, 2], access: [3, 4] }];
+        let g2 = [
+            crate::barriers::Global { sync: [5, 6], access: [7, 8] },
+            crate::barriers::Global { sync: [9, 10], access: [11, 12] },
+        ];
+        buf.push(&g1, &[]);
+        buf.push(&g2, &[]);
+        let ptr_g = buf.globals.as_ptr();
+        let cap_g = buf.globals.capacity();
+
+        let peeked = buf.to_batches();
+        assert_eq!(peeked.len(), 2);
+        assert_eq!(buf.spans.len() + buf.original.len(), 2);
+
+        let taken = buf.take_batches();
+        assert_eq!(taken.len(), 2);
+        assert!(buf.spans.is_empty());
+        assert!(buf.globals.is_empty());
+        assert_eq!(buf.globals.as_ptr(), ptr_g);
+        assert_eq!(buf.globals.capacity(), cap_g);
     }
 }

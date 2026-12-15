@@ -1473,6 +1473,8 @@ fn start() {
     tracing::info!(
         threads = n,
         coalesce_limit = coalesce_limit(),
+        pr2870 = crate::hot_paths(),
+        pr2864 = crate::readonly_bindings(),
         early_priority = early_priority(),
         largest_first = by_size,
         priority = prio_mode.label(),

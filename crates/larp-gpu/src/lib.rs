@@ -231,3 +231,17 @@ fn enabled_by_default(name: &str) -> bool {
         value == "0" || value.eq_ignore_ascii_case("off")
     })
 }
+
+/// Runtime switches for the Linux ports of upstream #2870 and #2864.
+/// Resolve once per process so cache policies cannot change mid-recording.
+#[inline]
+pub(crate) fn hot_paths() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PR_2870").as_deref() == Ok("1"))
+}
+
+#[inline]
+pub(crate) fn readonly_bindings() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PR_2864").as_deref() == Ok("1"))
+}
