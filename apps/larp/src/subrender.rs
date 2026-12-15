@@ -3588,7 +3588,14 @@ fn parse_boost_priority(val: Option<&str>) -> Option<i32> {
 fn boost_priority() -> Option<i32> {
     static PRIORITY: OnceLock<Option<i32>> = OnceLock::new();
     *PRIORITY.get_or_init(|| {
-        let priority = parse_boost_priority(std::env::var("LARP_SUBRENDER_BOOST_PRIORITY").ok().as_deref());
+        let priority = match std::env::var("LARP_SUBRENDER_BOOST_PRIORITY").ok() {
+            Some(v) => parse_boost_priority(Some(v.as_str())),
+            // Under Wine/Proton, per-phase `GetThreadPriority`/`SetThreadPriority`
+            // causes synchronous `wineserver` IPC storms across 8 recording threads
+            // and lets recording threads preempt `larp-list-*` translators on 8C/16T.
+            None if larp_gpu::on_wine() => None,
+            None => parse_boost_priority(None),
+        };
         tracing::info!(?priority, "perf: critical-path subrender priority boost (LARP_SUBRENDER_BOOST_PRIORITY)");
         priority
     })

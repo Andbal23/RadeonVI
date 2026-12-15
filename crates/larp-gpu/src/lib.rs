@@ -218,6 +218,11 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
+/// Whether the process is running under Wine / Proton (`ntdll!wine_get_version`).
+pub fn on_wine() -> bool {
+    host::on_wine()
+}
+
 fn enabled_by_default(name: &str) -> bool {
     !std::env::var(name).is_ok_and(|value| {
         let value = value.trim();

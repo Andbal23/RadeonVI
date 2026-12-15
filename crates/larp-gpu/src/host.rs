@@ -9115,11 +9115,15 @@ impl Host {
     fn remake_drain_paced(mut handles: Vec<u64>) {
         static PENDING: std::sync::Mutex<std::collections::VecDeque<u64>> =
             std::sync::Mutex::new(std::collections::VecDeque::new());
+        static HAS_PENDING: AtomicBool = AtomicBool::new(false);
         let budget = Self::mirror_budget_us();
         if budget == 0 {
             for handle in handles {
                 crate::descriptor::remake(handle, crate::descriptor::host::By::Drain);
             }
+            return;
+        }
+        if handles.is_empty() && !HAS_PENDING.load(Ordering::Relaxed) {
             return;
         }
         if handles.len() > 1 {
@@ -9129,6 +9133,7 @@ impl Host {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         pending.extend(handles);
         if pending.is_empty() {
+            HAS_PENDING.store(false, Ordering::Relaxed);
             return;
         }
         let started = std::time::Instant::now();
@@ -9140,6 +9145,7 @@ impl Host {
                 break;
             }
         }
+        HAS_PENDING.store(!pending.is_empty(), Ordering::Relaxed);
     }
 
     /// [`Host::texture_send`]'s drain of what the events queued.
@@ -15752,19 +15758,11 @@ fn buffers() -> u32 {
     {
         return n;
     }
-    // Frame generation (FSR / XeSS / DLSS) presents an interpolated frame plus
-    // the real frame each game tick; with only 2 backbuffers, `Present()`
-    // can stall waiting for a free backbuffer (freaky-larp ffd25577).
-    let fg_env = std::env::var("LARP_FRAME_GENERATION")
-        .is_ok_and(|v| {
-            let v = v.trim();
-            !v.is_empty() && !v.eq_ignore_ascii_case("off") && v != "0" && !v.eq_ignore_ascii_case("false")
-        });
-    if crate::dlssfg::generated_each() > 0 || fg_env {
-        3
-    } else {
-        BUFFERS
-    }
+    // VODKA drives FSR/XeSS Frame Generation in NO_SWAP_CHAIN mode with its own
+    // manual Present pacer; 3 swapchain backbuffers let the CPU race ahead by
+    // an extra frame when CPU-bound on Linux/Wine, causing sawtooth frame
+    // bunching. Keep 2 by default (LARP_SWAPCHAIN_BUFFERS=3 remains opt-in).
+    BUFFERS
 }
 
 /// Whether the swap chain was made to present without waiting for the

@@ -196,10 +196,9 @@ fn summary<'a>(
         textures.extend(d.wrote.keys().copied());
         s.weight += 1;
         for step in &d.copies {
-            s.weight += 1;
             match step {
                 &Step::Copy(dst, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
+                    s.weight += 1 + (len >> 16) as u64;
                     s.reads.push((0, src, src + len, K_COPY));
                     s.reads.push((0, dst, dst + len, K_COPY));
                     s.title_writes.push((dst, dst + len));
@@ -207,16 +206,19 @@ fn summary<'a>(
                     s.writes.push((0, dst, dst + len));
                 }
                 &Step::Fill(_, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
+                    s.weight += 1 + (len >> 16) as u64;
                     s.reads.push((0, src, src + len, K_FILL));
                 }
-                &Step::HostRead(src, len, _) => s.reads.push((0, src, src + len, K_HOST)),
-                Step::Refresh(copy, address, len, _) | Step::Exact(copy, address, len, _) => {
+                &Step::HostRead(src, len, _) => {
+                    s.weight += 1;
+                    s.reads.push((0, src, src + len, K_HOST));
+                }
+                Step::Refresh(copy, address, len, _) => {
+                    s.weight += 1;
                     let (from, to) = (*address, *address + *len);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, from, to, K_REFRESH));
-                    if matches!(step, Step::Refresh(..))
-                        && let Some((w, by)) = line
+                    if let Some((w, by)) = line
                         && super::touches_other(w, by, mine, from, to)
                     {
                         // This may update a GPU-visible copy during
@@ -227,11 +229,28 @@ fn summary<'a>(
                         }
                     }
                 }
+                Step::Exact(copy, address, len, _) => {
+                    // Promoted bindings emit many tiny per-draw constant/SRV
+                    // snapshots (`Step::Exact`). Weight them by 64 KiB DMA size
+                    // rather than +1 each so SendPrep doesn't over-split into
+                    // 10-12 D3D12 submissions/frame on Wine/vkd3d-proton, while
+                    // still recording `s.reads` for exact dependency ordering.
+                    s.weight += (*len >> 16) as u64;
+                    let (from, to) = (*address, *address + *len);
+                    let mine = std::sync::Arc::as_ptr(copy) as usize;
+                    s.reads.push((mine, from, to, K_REFRESH));
+                }
                 Step::GpuWrite(copy, address, len) => {
+                    s.weight += 1;
                     s.writes.push((std::sync::Arc::as_ptr(copy) as usize, *address, *address + *len));
                 }
-                Step::Run(_) => s.run = true,
-                Step::Host(_) => {}
+                Step::Run(_) => {
+                    s.weight += 1;
+                    s.run = true;
+                }
+                Step::Host(_) => {
+                    s.weight += 1;
+                }
             }
         }
         s.writes.extend(d.writes.iter().map(|&(at, _, len)| (0, at, at.saturating_add(len))));

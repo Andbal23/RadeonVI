@@ -1,5 +1,15 @@
 # Changelog
 
+## RadeonVI 0.8.2
+
+- **Eliminated Wine/Proton `wineserver` priority-IPC storms & translator starvation (`thin_wait_ms` hitches):**
+  - `LARP_THIN_PRIORITY` now defaults to `above_normal` (set once at worker startup) on Wine/Proton instead of `demand_above_normal`, avoiding hundreds of synchronous per-list `SetThreadPriority` `wineserver` IPC round-trips per frame.
+  - `LARP_SUBRENDER_BOOST_PRIORITY` now defaults to off (`None`) on Wine/Proton so the 8 recording threads neither hammer `wineserver` per phase nor preempt `larp-list-*` translators on 8C/16T CPUs.
+- **Fixed `SendPrep` 3× over-splitting with Promoted Bindings (`+4–5 ms/frame` CPU savings):**
+  - Weight `Step::Exact` by 64 KiB DMA size (`len >> 16`) instead of `+1` per tiny promoted constant snapshot (keeping full `s.reads` dependency tracking), preventing `SendPrep` from splitting into 11 D3D12 submissions/frame on Wine/vkd3d-proton.
+- **Fixed CPU-bound FSR FG sawtooth jitter (`delta_p95`):**
+  - Reverted default swapchain backbuffer count to `2` for VODKA's `NO_SWAP_CHAIN` FSR FG pacer (`LARP_SWAPCHAIN_BUFFERS=3` remains opt-in), and added a lock-free `HAS_PENDING` fast-path to `remake_drain_paced`.
+
 ## RadeonVI 0.8.1
 
 - **Fixed `execute_indirect` crash on entering the world (`draw.rs:10935`)**: removed stale `last_indirect_args` / `last_indirect_count` merge remnants in `crates/larp-gpu/src/draw.rs` so `execute_indirect` uses the `Memo::find` handles directly instead of unwrapping an unpopulated `Option`.

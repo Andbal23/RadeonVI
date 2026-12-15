@@ -618,7 +618,15 @@ impl PriorityMode {
 
 fn priority_mode() -> PriorityMode {
     static MODE: OnceLock<PriorityMode> = OnceLock::new();
-    *MODE.get_or_init(|| PriorityMode::parse(std::env::var("LARP_THIN_PRIORITY").ok().as_deref()))
+    *MODE.get_or_init(|| match std::env::var("LARP_THIN_PRIORITY").ok() {
+        Some(v) => PriorityMode::parse(Some(v.as_str())),
+        // Under Wine/Proton, per-recording `Demand` toggling issues hundreds of
+        // synchronous `wineserver` `SetThreadPriority` IPCs per frame and starves
+        // translators behind recording threads (`thin_wait_ms` spikes). Set
+        // `AboveNormal` once at worker startup unless explicitly overridden.
+        None if crate::host::on_wine() => PriorityMode::AboveNormal,
+        None => PriorityMode::parse(None),
+    })
 }
 
 #[inline]
