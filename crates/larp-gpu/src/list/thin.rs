@@ -588,6 +588,29 @@ fn take_required(ready: &mut VecDeque<Arc<Recording>>, by_size: bool) -> Option<
     ready.remove(index)
 }
 
+// A long list can accumulate dozens of chunks while an earlier batch is
+// being submitted. Give it a head start before its own submit, but keep
+// alternate background dequeues FIFO so small jobs cannot starve.
+fn take_background(ready: &mut VecDeque<Arc<Recording>>, prefer_large: &mut bool) -> Option<Arc<Recording>> {
+    if ready.len() > 1 && *prefer_large {
+        let mut largest = 4 * CHUNK as u64;
+        let mut index = 0;
+        for (i, rec) in ready.iter().take(32).enumerate() {
+            let work = rec.remaining_work();
+            if work > largest {
+                largest = work;
+                index = i;
+            }
+        }
+        if index != 0 {
+            *prefer_large = false;
+            return ready.remove(index);
+        }
+    }
+    *prefer_large = true;
+    ready.pop_front()
+}
+
 fn take_ready(ready: &mut VecDeque<Arc<Recording>>, submitting: bool, by_size: bool) -> Option<Arc<Recording>> {
     if submitting && let Some(required) = take_required(ready, by_size) {
         return Some(required);
@@ -1408,8 +1431,10 @@ fn start() {
     let prio_mode = priority_mode();
     let fast_cores = fast_cores_enabled();
     let by_size = largest_first();
+    let background_lpt = by_size && std::env::var("LARP_THIN_BACKGROUND_LPT").as_deref() == Ok("1");
     for i in 0..n {
         let worker = move || {
+            let mut prefer_large = true;
             TRANSLATOR.set(true);
             let slot = i.min(MOST_THREADS - 1);
             SHARD.set(slot);
@@ -1442,7 +1467,13 @@ fn start() {
                         ready = held(&READY);
                     }
                     loop {
-                        if let Some(r) = take_ready(&mut ready.queue, SUBMITTING.load(Acquire) != 0, by_size) {
+                        let submitting = SUBMITTING.load(Acquire) != 0;
+                        let next = if background_lpt && !submitting {
+                            take_background(&mut ready.queue, &mut prefer_large)
+                        } else {
+                            take_ready(&mut ready.queue, submitting, by_size)
+                        };
+                        if let Some(r) = next {
                             break r;
                         }
                         ready.idle += 1;
@@ -1473,6 +1504,7 @@ fn start() {
     tracing::info!(
         threads = n,
         coalesce_limit = coalesce_limit(),
+        background_lpt,
         pr2870 = crate::hot_paths(),
         pr2864 = crate::readonly_bindings(),
         early_priority = early_priority(),
@@ -3016,6 +3048,21 @@ mod scheduler_tests {
         // SAFETY: the scoped workers have joined. Reclaim the test fixture
         // here so the CPU-only list never enters the device recycling pool.
         unsafe { drop(Box::from_raw(back as *mut List)) };
+    }
+
+    #[test]
+    fn background_prefers_long_streams_with_fifo_progress() {
+        let [a, b, c, d] = [job(false), job(false), job(false), job(false)];
+        b.handed_words.store(5000, Release);
+        b.translated_words.store(4000, Release);
+        c.handed_words.store(4000, Release);
+        d.handed_words.store(4000, Release);
+        let mut queue = VecDeque::from([a.clone(), b.clone(), c.clone(), d.clone()]);
+        let mut prefer = true;
+        for expected in [&c, &a, &d, &b] {
+            assert!(Arc::ptr_eq(&take_background(&mut queue, &mut prefer).unwrap(), expected));
+        }
+        assert!(take_background(&mut queue, &mut prefer).is_none());
     }
 
     #[test]

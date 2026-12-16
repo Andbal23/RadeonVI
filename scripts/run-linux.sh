@@ -10,6 +10,8 @@ Usage: scripts/run-linux.sh [options] [-- extra vodka.exe args]
   --resolution WxH    output size or auto, e.g. 3440x1440 or 5120x1440 (see scripts/lib/resolutions.txt)
   --aniso N           minimum anisotropic filtering for eligible textures (off, 2, 4, 8, 16)
   --4k | --1440p      shortcuts for 3840x2160 or 2560x1440
+  --4k-30             4K FSR Performance, 30 FPS cap, frame generation off
+  --4k-30-fg          4K FSR Performance, 30 FPS cap, 2x FSR with engine pacing
   --portwatch         4K FSR Quality (1440p->4K), HW-RT on, frame generation and texture thinning off
   --hdr | --sdr       Wayland HDR10 on/off (default: on under Wayland)
   --hud               MangoHud overlay (Shift_R+F12 toggles MangoHud; F9 toggles in-engine overlay)
@@ -46,6 +48,7 @@ _caller_override_vars=(
     LARP_FRAME_RATE
     LARP_FSR4
     LARP_FSR4_PROVIDER
+    LARP_FSR_SWAPCHAIN
     LARP_RT
     LARP_STREAM_THIN
     LARP_MIP_BIAS
@@ -97,6 +100,20 @@ while [[ $# -gt 0 ]]; do
         --aniso) LARP_ANISO_MIN="${2:?--aniso requires off, 2, 4, 8 or 16}"; shift 2 ;;
         --4k) res_mode="3840x2160"; shift ;;
         --1440p) res_mode="2560x1440"; shift ;;
+        --4k-30|--4k-30-fg)
+            res_mode="3840x2160"
+            export LARP_UPSCALER=fsr
+            export LARP_UPSCALER_SCALE=0.5
+            export LARP_FRAME_RATE=30
+            if [[ "$1" == --4k-30-fg ]]; then
+                export LARP_FRAME_GENERATION=2x
+                export LARP_FRAME_GENERATOR=fsr
+                export LARP_FSR_SWAPCHAIN=0
+            else
+                export LARP_FRAME_GENERATION=off
+            fi
+            shift
+            ;;
         --portwatch)
             res_mode="3840x2160"
             export LARP_UPSCALER=fsr
@@ -527,9 +544,10 @@ export LARP_SEPARATE_UI_4K="${LARP_SEPARATE_UI_4K:-1}"
 export LARP_VSYNC="${LARP_VSYNC:-0}"
 export LARP_NO_TEARING="${LARP_NO_TEARING:-1}"
 export LARP_OPT_FEED_UNLOCKED="${LARP_OPT_FEED_UNLOCKED:-0}"
-# Experimental default for the tested RDNA2 tier. Explicit 0 restores separate lists.
+# Tier 1 RDNA2 uses engine pacing for FSR FG. Explicit 1 restores the AMD swap chain.
 if [[ "${HW_GPU_GEN:-}" == rdna2 && "${HW_TIER:-}" == t1 ]]; then
     export LARP_COALESCE_THIN_LISTS="${LARP_COALESCE_THIN_LISTS:-10}"
+    export LARP_FSR_SWAPCHAIN="${LARP_FSR_SWAPCHAIN:-0}"
 fi
 export LARP_SENDPREP_CACHE_WEIGHT="${LARP_SENDPREP_CACHE_WEIGHT:-0}"
 export LARP_HEAP_GAP="${LARP_HEAP_GAP:-4096}"

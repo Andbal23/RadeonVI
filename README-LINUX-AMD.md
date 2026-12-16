@@ -93,7 +93,9 @@ Further checks on 2026-12-14 (RX 6800 XT, Ryzen 7 5700X, kernel 7.3 zen, 1440p t
 
 `scripts/run-linux.sh` sources `scripts/lib/hwdetect.sh` and `scripts/lib/fsr4.sh` and sets each value below only when the variable is not already set (`${VAR:-tier}`). Override one with `VAR=value ./scripts/run-linux.sh ...`.
 
-#### GPU experiments in v0.8.7
+#### Frame generation and GPU options in v0.8.8
+
+On tier 1 RDNA2, FSR frame generation now uses the engine pacer by default. Set `LARP_FSR_SWAPCHAIN=1` for AMD swapchain pacing. This change leaves your frame cap, upscaler and frame generation selection intact.
 
 Set one variable before launch and restart the game between comparisons. The Linux launch script enables list coalescing on tier 1 RDNA2 only. Set `LARP_COALESCE_THIN_LISTS=0` to disable it. The startup log for deferred lists records the limit. SendPrep weight caching defaults to off.
 
@@ -101,6 +103,9 @@ Set one variable before launch and restart the game between comparisons. The Lin
 | --- | --- |
 | `LARP_COALESCE_THIN_LISTS=10` | Combines eligible adjacent lists and raises the handoff threshold from 384 to 768 words. Use 2–32 for a specific limit or 1 for 10. |
 | `LARP_SENDPREP_CACHE_WEIGHT=1` | Caches preparation weights to avoid rescanning steps on submission. |
+| `LARP_THIN_BACKGROUND_LPT=1` | Experimental, off by default. When no submission is waiting, workers can start a long backlog early. Each worker returns to FIFO after skipping the head. Requires largest-first scheduling. |
+
+The five-second `prep breakdown` retains `tex_send` as a subtotal. Its four components are `pieces`, `pool`, `textures` (including mip handles) and `open_objects` (including submission bookkeeping). Hitch lines report these components in microseconds since the previous Present. They measure CPU elapsed time and can include waits. Avoid adding the subtotal to its components.
 
 For a separate timing run, set `LARP_FENCE_TRACE=1` with info logging and run
 `python3 scripts/fence-trace.py game.log --min-draws 9000 --max-draws 12000`.
@@ -210,6 +215,14 @@ The English launcher has five tabs.
 # Use one of the outputs listed in scripts/lib/resolutions.txt
 ./scripts/run-linux.sh --resolution 5120x1440 --sdr
 python3 scripts/auto-bench.py --resolution 3440x1440 --sdr --mode quality --fg off
+
+# Target 30 base FPS with 2x FSR frame generation and the engine's frame pacer.
+# Uses the configured FSR upscaler version and RT settings for this launch.
+./scripts/run-linux.sh --4k-30-fg --hdr
+
+# Target 30 base FPS at 4K with FSR Performance and frame generation off.
+# Keeps your FSR version and RT settings. Applies only to this launch.
+./scripts/run-linux.sh --4k-30 --hdr
 
 # Play PortWatch-compliant 4K FSR Quality (1440p->4K), HW-RT on, FG and texture thinning off
 ./scripts/run-linux.sh --portwatch        # add --sdr on Wayland SDR monitors

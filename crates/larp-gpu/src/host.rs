@@ -461,6 +461,13 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
     let mut spans: Vec<CopySpan> = Vec::with_capacity(starts.len());
     let mut active = std::collections::BinaryHeap::new();
     for buffer in starts.chunk_by(|a, b| a.0 == b.0) {
+        // Repeated full-buffer uploads share both endpoints. Sorting by
+        // (destination, start, input index) puts the last writer last.
+        if buffer.len() > 1 && buffer.iter().all(|b| (b.1, b.3) == (buffer[0].1, buffer[0].3)) {
+            let &(_, from, copy, to) = buffer.last().unwrap();
+            spans.push(CopySpan { copy, from, to });
+            continue;
+        }
         // A single destination can receive many disjoint ranges in
         // arbitrary order. Once sorted, they need no active heap.
         if buffer.windows(2).all(|pair| pair[0].3 <= pair[1].1) {
@@ -504,6 +511,13 @@ fn copy_spans(places: impl ExactSizeIterator<Item = (usize, u64, u64)>) -> Vec<C
 #[cfg(test)]
 mod copy_span_tests {
     use super::copy_spans;
+
+    #[test]
+    fn repeated_ranges_keep_last_writer_per_destination() {
+        let spans = copy_spans([(2, 4, 8), (1, 0, 4), (2, 4, 8), (1, 0, 4)].into_iter());
+        let writes: Vec<_> = spans.iter().map(|s| (s.copy, s.from, s.to)).collect();
+        assert_eq!(writes, [(3, 0, 4), (2, 4, 12)]);
+    }
 
     #[test]
     fn disjoint_sorted_destinations_keep_original_sources_across_overlaps() {
@@ -1793,10 +1807,12 @@ pub(crate) fn disable_thread_power_throttling() {
     }
 }
 
-/// Per-stage submission preparation time (microseconds) since the last 5s report:
+/// Per-stage submission preparation time (microseconds) since the last Present:
 /// 0 early_send, 1 ask_once, 2 run_deferred+preludes, 3 flush+snapshots,
-/// 4 pieces+tex_send, 5 small+heap_send, 6 card_before.
-static PREP_BREAKDOWN: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// 4 pieces, 5 small+heap_send, 6 card_before, 7 pool, 8 textures, 9 open objects.
+const PREP_STAGES: usize = 10;
+static PREP_BREAKDOWN: [std::sync::atomic::AtomicU64; PREP_STAGES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PREP_STAGES];
 
 /// Per-frame microsecond breakdown slots for hitch diagnostics (`LARP_HITCH_MS`).
 pub(crate) const HITCH_PRESENT: usize = 0;
@@ -8598,7 +8614,13 @@ impl Host {
         if owned.is_empty() {
             return;
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        // The usual batch has no readbacks. Keep its allocation and avoid
+        // moving every upload through a second growing Vec.
+        let (owned, up): (Vec<_>, Vec<_>) = if owned.iter().any(|send| send.copy.readback().is_some()) {
+            owned.into_iter().partition(|send| send.copy.readback().is_some())
+        } else {
+            (Vec::new(), owned)
+        };
         // Flush any pending alias-pool tile mappings on the graphics queue
         // ahead of uploads into newly created tiled alias-pool buffers
         // (`shadow::owned_copy`), and order the copy queue behind `tiles_fence`
@@ -12130,20 +12152,22 @@ impl Host {
         PREP_BREAKDOWN[3].fetch_add((pb_t4 - pb_t3).as_micros() as u64, Ordering::Relaxed);
         crate::submitzones::to(crate::submitzones::Place::PiecesSend);
         self.pieces_send(this_submission);
+        let pieces_end = std::time::Instant::now();
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         // Flush alias-pool tile mappings first in case any texture target is
         // a newly created tiled alias-pool member.
         crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        let texture_start = crate::fence_trace::enabled().then(std::time::Instant::now);
+        let texture_start = std::time::Instant::now();
         self.texture_send(this_submission, prelude_sends.as_mut());
-        if let Some(start) = texture_start {
+        let texture_end = std::time::Instant::now();
+        if crate::fence_trace::enabled() {
             crate::fence_trace::event([
                 5,
                 this_submission,
-                start.elapsed().as_micros() as u64,
-                (start - pb_t4).as_micros() as u64,
+                (texture_end - texture_start).as_micros() as u64,
+                (texture_start - pb_t4).as_micros() as u64,
                 0,
             ]);
         }
@@ -12192,7 +12216,14 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         let pb_t5 = std::time::Instant::now();
-        PREP_BREAKDOWN[4].fetch_add((pb_t5 - pb_t4).as_micros() as u64, Ordering::Relaxed);
+        for (slot, elapsed) in [
+            (4, pieces_end - pb_t4),
+            (7, texture_start - pieces_end),
+            (8, texture_end - texture_start),
+            (9, pb_t5 - texture_end),
+        ] {
+            PREP_BREAKDOWN[slot].fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
+        }
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut());
@@ -16118,6 +16149,7 @@ struct Meter {
     prep_copies: HitchCopies,
     /// The hitch slots' microseconds summed since the last 5 s report.
     budget_us: [u64; 10],
+    prep_us: [u64; PREP_STAGES],
     back_copies: HitchCopies,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
@@ -16137,6 +16169,7 @@ impl Meter {
             intervals: Vec::new(),
             prep_copies: HitchCopies::default(),
             budget_us: [0; 10],
+            prep_us: [0; PREP_STAGES],
             back_copies: HitchCopies::default(),
             caption: None,
             plots: Plots::new(),
@@ -16191,6 +16224,10 @@ impl Meter {
     fn frame(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
         let h_us = HITCH_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        let prep = PREP_BREAKDOWN.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+        for (sum, us) in self.prep_us.iter_mut().zip(prep) {
+            *sum += us;
+        }
         for (sum, us) in self.budget_us.iter_mut().zip(h_us) {
             *sum += us;
         }
@@ -16231,6 +16268,13 @@ impl Meter {
                     copyback_mb = format_args!("{:.2}", back[1] as f64 / 1e6),
                     draws = frame_draws,
                     making = crate::pipeline::making(),
+                    early_send_us = prep[0],
+                    run_def_us = prep[2],
+                    pieces_us = prep[4],
+                    pool_us = prep[7],
+                    textures_us = prep[8],
+                    open_objects_us = prep[9],
+                    small_heap_us = prep[5],
                     "hitch: frame interval exceeded threshold"
                 );
                 #[cfg(feature = "diagnostics")]
@@ -16567,7 +16611,7 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
-            let pb = PREP_BREAKDOWN.each_ref().map(|v| v.swap(0, Ordering::Relaxed) as f64 / 1e3 / report_frames);
+            let pb = std::mem::take(&mut self.prep_us).map(|v| v as f64 / 1e3 / report_frames);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
@@ -16575,8 +16619,10 @@ impl Meter {
                 making = crate::pipeline::making(),
             );
             tracing::info!(
-                "  prep breakdown (ms/frame): early_send={:.2} ask_once={:.2} run_def={:.2} flush_snap={:.2} tex_send={:.2} small_heap={:.2} card_before={:.2}",
-                pb[0], pb[1], pb[2], pb[3], pb[4], pb[5], pb[6],
+                "  prep breakdown (ms/frame): early_send={:.2} ask_once={:.2} run_def={:.2} flush_snap={:.2} tex_send={:.2} small_heap={:.2} card_before={:.2} \
+                 pieces={:.2} pool={:.2} textures={:.2} open_objects={:.2}",
+                pb[0], pb[1], pb[2], pb[3], pb[4] + pb[7] + pb[8] + pb[9], pb[5], pb[6],
+                pb[4], pb[7], pb[8], pb[9],
             );
             // Samples overlap across threads and nested waits: a guide to
             // where a frame's time goes, not a sum of it.

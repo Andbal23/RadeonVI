@@ -1,5 +1,12 @@
 # Changelog
 
+## RadeonVI 0.8.8 (Stable)
+
+- Tier 1 RDNA2 now uses the engine pacer for FSR frame generation. Set `LARP_FSR_SWAPCHAIN=1` to restore AMD swapchain pacing. Other hardware tiers keep their defaults.
+- Run `./scripts/run-linux.sh --4k-30-fg --hdr` for 4K HDR, FSR Performance, a 30 FPS base cap and 2× FSR frame generation. Use `--4k-30` for the same target without frame generation. Both presets keep the configured FSR version.
+- Reduced temporary allocations for buffer uploads and simplified repeated writes to identical ranges. The log now breaks down texture and buffer preparation during hitches. Experimental background list prioritization stays off by default.
+- On a Ryzen 7 5700X and RX 6800 XT at 4K HDR with RT, FSR 4 Performance and 2× FG, two stationary and rotating camera tests averaged 30.00 base FPS with 1% lows of 26.82 and 26.18 FPS. The same build with AMD swapchain pacing averaged 27.77 FPS. Scene load varied. Heavy city driving, long sessions and visual parity remain unverified.
+
 ## RadeonVI 0.8.7 (Experimental)
 
 - The Linux launcher combines eligible adjacent command lists on tier 1 RDNA2 by default. This adapts freaky-larp 31b1f123 and raises the worker handoff threshold from 384 to 768 words. Set `LARP_COALESCE_THIN_LISTS=0` to restore separate lists.

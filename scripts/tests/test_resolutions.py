@@ -55,7 +55,16 @@ class ResolutionTests(unittest.TestCase):
             env = dict(PATH=os.environ["PATH"], HOME=tmp, LARP_HW_TIER="t2", HW_MESA_VERSION="26.3.2")
             def launch(*args):
                 return subprocess.run([run, "--print-env", *args], env=env, text=True, capture_output=True)
+            profile = launch("--4k-30")
+            for setting in ("RESOLUTION=3840x2160", "UPSCALER=fsr", "UPSCALER_SCALE=0.5",
+                            "FRAME_RATE=30", "FRAME_GENERATION=off"):
+                self.assertIn(f"LARP_{setting}\n", profile.stdout, profile.stderr)
+            paced = launch("--4k-30-fg")
+            for setting in ("RESOLUTION=3840x2160", "UPSCALER=fsr", "UPSCALER_SCALE=0.5",
+                            "FRAME_RATE=30", "FRAME_GENERATION=2x", "FRAME_GENERATOR=fsr", "FSR_SWAPCHAIN=0"):
+                self.assertIn(f"LARP_{setting}\n", paced.stdout, paced.stderr)
             saved = launch()
+            self.assertNotIn("LARP_FSR_SWAPCHAIN=0\n", saved.stdout)
             self.assertIn("LARP_RESOLUTION=3440x1440\n", saved.stdout, saved.stderr)
             self.assertIn("LARP_OBJECT_DIRECT=1\n", saved.stdout)
             self.assertIn("LARP_PERF_OVERLAY=simple\n", saved.stdout)
